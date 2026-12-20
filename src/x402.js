@@ -3,6 +3,7 @@
  * Supports 24 x402 B2A endpoints (23 paid per-call intelligence, action & LLM tools + 1 $5.00 30-day API Pass) on Base Mainnet.
  */
 import crypto from "node:crypto";
+import { getDefaultCreditsStore, formatMicroUsd } from "./credits-store.js";
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString("hex");
 
@@ -943,6 +944,13 @@ export function build402Challenge(routePath, resourceUrl, customRouteSpec = null
       iconUrl: "https://agent-kiosk.vercel.app/favicon.ico",
       tags: tagsWithAttested,
     },
+    card_credits: {
+      provider: "creem.io",
+      account_url: `${new URL(resourceUrl).origin}/account`,
+      packs_usd: [5, 15, 50],
+      auth_header: "X-API-KEY: ak_cr_...",
+      note: "Pay with Credit/Debit Card, Apple Pay, or Google Pay. Charged only on HTTP 200 success.",
+    },
     accepts: [
       {
         scheme: "exact",
@@ -1053,6 +1061,141 @@ export async function verifyAndSettlePayment(
         settlementHeader: null,
       };
     }
+  }
+
+  // 1b. Hybrid Card Credit Account API Key (ak_cr_<prefix>_<secret>) — 2-phase atomic reserve
+  if (routePath !== "/v1/buy-pass" && providedKey && providedKey.startsWith("ak_cr_")) {
+    const store = getDefaultCreditsStore();
+    if (!store) {
+      return {
+        authorized: false,
+        statusCode: 503,
+        errorCode: "credits_not_configured",
+        challenge: {
+          ok: false,
+          error_code: "credits_not_configured",
+          error: "Card credit billing database is not configured on this instance.",
+        },
+        challengeHeader: null,
+      };
+    }
+    const keyInfo = await store.verifyCreditApiKey(providedKey);
+    if (!keyInfo) {
+      return {
+        authorized: false,
+        statusCode: 401,
+        errorCode: "invalid_credit_api_key",
+        challenge: {
+          ok: false,
+          error_code: "invalid_credit_api_key",
+          error: "Invalid or revoked Agent Kiosk credit API key (ak_cr_...).",
+        },
+        challengeHeader: null,
+      };
+    }
+
+    const routeSpec = customRouteSpec || PRICING[routePath] || PRICING["/v1/social-search"];
+    const costMicroUsd = Number(routeSpec?.amount || 20000);
+    const idempotencyKey = String(
+      req?.headers?.["idempotency-key"] ||
+        req?.headers?.["x-idempotency-key"] ||
+        extraAuthArgs?.idempotency_key ||
+        ""
+    ).trim() || null;
+
+    const reservation = await store.reserveCredit({
+      userId: keyInfo.user_id,
+      apiKeyId: keyInfo.api_key_id,
+      route: routePath,
+      costMicroUsd,
+      idempotencyKey,
+    });
+
+    if (reservation.status === "account_blocked") {
+      return {
+        authorized: false,
+        statusCode: 403,
+        errorCode: "account_blocked",
+        challenge: {
+          ok: false,
+          error_code: "account_blocked",
+          account_status: reservation.accountStatus,
+          error: `Account is currently ${reservation.accountStatus}. Contact support to resolve.`,
+        },
+        challengeHeader: null,
+      };
+    }
+
+    if (reservation.status === "in_flight") {
+      return {
+        authorized: false,
+        statusCode: 409,
+        errorCode: "idempotency_in_flight",
+        challenge: {
+          ok: false,
+          error_code: "idempotency_in_flight",
+          error: "A request with this Idempotency-Key is already in progress. Retry in 2 seconds.",
+          retry_after_seconds: 2,
+        },
+        challengeHeader: null,
+      };
+    }
+
+    if (reservation.status === "insufficient_credits") {
+      const { body: challenge, headerBase64 } = build402Challenge(
+        routePath,
+        resourceUrl,
+        customRouteSpec,
+        req?.method || "POST"
+      );
+      return {
+        authorized: false,
+        statusCode: 402,
+        errorCode: "insufficient_credits",
+        challenge: {
+          ...challenge,
+          error_code: "insufficient_credits",
+          error: `Insufficient API credits: balance $${formatMicroUsd(reservation.balanceMicroUsd)}, required $${formatMicroUsd(reservation.requiredMicroUsd)} for ${routePath}. Top up at ${new URL(resourceUrl).origin}/account or pay per call via x402.`,
+          balance_micro_usd: reservation.balanceMicroUsd,
+          balance_usd: formatMicroUsd(reservation.balanceMicroUsd),
+          required_micro_usd: reservation.requiredMicroUsd,
+          required_usd: formatMicroUsd(reservation.requiredMicroUsd),
+          topup_url: `${new URL(resourceUrl).origin}/account`,
+        },
+        challengeHeader: headerBase64,
+      };
+    }
+
+    if (reservation.status === "replay") {
+      return {
+        authorized: true,
+        mode: "creem-credits",
+        idempotentReplay: true,
+        cachedResponse: reservation.responseCache || null,
+        payer: keyInfo.email,
+        userId: keyInfo.user_id,
+        apiKeyId: keyInfo.api_key_id,
+        holdId: reservation.holdId,
+        costMicroUsd: reservation.costMicroUsd,
+        balanceAfterReserveMicroUsd: reservation.balanceMicroUsd,
+        creditsStore: store,
+        settlementHeader: null,
+      };
+    }
+
+    return {
+      authorized: true,
+      mode: "creem-credits",
+      idempotentReplay: false,
+      payer: keyInfo.email,
+      userId: keyInfo.user_id,
+      apiKeyId: keyInfo.api_key_id,
+      holdId: reservation.holdId,
+      costMicroUsd: reservation.costMicroUsd,
+      balanceAfterReserveMicroUsd: reservation.balanceMicroUsd,
+      creditsStore: store,
+      settlementHeader: null,
+    };
   }
 
   // 2. Require x402 PAYMENT-SIGNATURE (v2) or X-PAYMENT (v1) header (or MCP argument / _meta["x402/payment"])

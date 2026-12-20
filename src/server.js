@@ -33,6 +33,24 @@ import {
   issuePrepaidPass,
   attestResponse,
 } from "./x402.js";
+import {
+  getDefaultCreditsStore,
+  formatMicroUsd,
+  normalizeEmail,
+  hashIp,
+} from "./credits-store.js";
+import {
+  CREDIT_PACKS,
+  createCreemCheckout,
+  handleCreemWebhook,
+} from "./creem.js";
+import { sendMagicLinkEmail } from "./mailer.js";
+import {
+  renderTermsHtml,
+  renderPrivacyHtml,
+  renderRefundsHtml,
+  renderAccountHtml,
+} from "./legal-and-account-ui.js";
 
 const PORT = Number(process.env.PORT || 4020);
 const TELEMETRY_GIST_ID = process.env.TELEMETRY_GIST_ID || "";
@@ -357,6 +375,7 @@ export const TELEMETRY = {
 
 function classifyAuthorizedCall(auth) {
   if (!auth || auth.mode === "api-key") return "internal_test_call";
+  if (auth.mode === "creem-credits") return "external_paid_call";
   const payerLower = String(auth.payer || "").toLowerCase();
   const isOwner = payerLower && payerLower === CONFIG.payToWallet.toLowerCase();
   if (auth.mode === "prepaid-pass") {
@@ -1439,34 +1458,75 @@ export const ALL_MCP_TOOLS = [
   })),
 ];
 
-function readJsonBody(req) {
+function readRawBody(req, maxBytes = 1_000_000) {
   return new Promise((resolve, reject) => {
-    let raw = "";
+    const chunks = [];
+    let total = 0;
     req.on("data", (chunk) => {
-      raw += chunk;
-      if (raw.length > 1_000_000) reject(new Error("Payload too large"));
-    });
-    req.on("end", () => {
-      if (!raw) return resolve({});
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        reject(new Error("Invalid JSON body"));
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        reject(new Error("Payload too large"));
+        return;
       }
+      chunks.push(buf);
     });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+function readJsonBody(req) {
+  return readRawBody(req, 1_000_000).then((buf) => {
+    if (!buf.length) return {};
+    try {
+      return JSON.parse(buf.toString("utf8"));
+    } catch {
+      throw new Error("Invalid JSON body");
+    }
+  });
+}
+
+function parseCookies(req) {
+  const out = {};
+  const header = String(req.headers.cookie || "");
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function makeSessionCookie(token, proto, clear = false) {
+  const parts = [
+    `ak_session=${clear ? "" : encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    clear ? "Max-Age=0" : `Max-Age=${14 * 86400}`,
+  ];
+  if (proto === "https") parts.push("Secure");
+  return parts.join("; ");
+}
+
+function getClientIp(req) {
+  return String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "")
+    .split(",")[0]
+    .trim();
 }
 
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
     "Access-Control-Allow-Headers":
-      "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT, X-PAYMENT-SIGNATURE, X-API-KEY, X-Siftah-Mode, Authorization, Mcp-Session-Id, Last-Event-Id",
+      "Content-Type, PAYMENT-SIGNATURE, X-PAYMENT, X-PAYMENT-SIGNATURE, X-API-KEY, X-Siftah-Mode, Authorization, Idempotency-Key, X-Idempotency-Key, Mcp-Session-Id, Last-Event-Id",
     "Access-Control-Expose-Headers":
-      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, Mcp-Session-Id",
+      "PAYMENT-REQUIRED, PAYMENT-RESPONSE, X-PAYMENT-RESPONSE, X-Credits-Charged-Usd, X-Credits-Remaining-Usd, X-Idempotent-Replay, Mcp-Session-Id",
     ...extraHeaders,
   });
   res.end(JSON.stringify(payload, null, 2));
@@ -1787,6 +1847,164 @@ export function createAppServer() {
         "Cache-Control": "public, max-age=86400",
       });
       return res.end(FAVICON_ICO);
+    }
+
+    // 0a. Creem-compliant Legal Pages & Developer Credit Dashboard
+    if (req.method === "GET" && pathname === "/terms") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(renderTermsHtml(baseUrl));
+    }
+    if (req.method === "GET" && pathname === "/privacy") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(renderPrivacyHtml(baseUrl));
+    }
+    if (req.method === "GET" && pathname === "/refunds") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(renderRefundsHtml(baseUrl));
+    }
+    if (req.method === "GET" && pathname === "/account") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      return res.end(renderAccountHtml(baseUrl));
+    }
+
+    // 0a-2. Hybrid Credit Account Auth, Keys, Creem Checkout & Raw-Body Webhook APIs
+    if (req.method === "POST" && pathname === "/api/webhooks/creem") {
+      try {
+        const rawBuf = await readRawBody(req, 1_000_000);
+        const store = getDefaultCreditsStore();
+        const result = await handleCreemWebhook(rawBuf, req.headers, store);
+        return sendJson(res, result.statusCode, result.body);
+      } catch (err) {
+        return sendJson(res, 500, { ok: false, error: err.message });
+      }
+    }
+
+    if (req.method === "POST" && pathname === "/api/auth/magic-link") {
+      const store = getDefaultCreditsStore();
+      if (!store) {
+        return sendJson(res, 503, { ok: false, error: "Credits database (DATABASE_URL) is not configured." });
+      }
+      try {
+        const body = await readJsonBody(req);
+        const email = normalizeEmail(body?.email);
+        if (!email) {
+          return sendJson(res, 400, { ok: false, error: "Please provide a valid email address." });
+        }
+        const { rawToken, expiresAt } = await store.createMagicLink(email, getClientIp(req));
+        const verifyUrl = `${baseUrl}/api/auth/verify?token=${encodeURIComponent(rawToken)}`;
+        const mailRes = await sendMagicLinkEmail({ to: email, verifyUrl });
+        return sendJson(res, 200, {
+          ok: true,
+          sent: mailRes.sent,
+          expires_at: expiresAt,
+          preview_url: mailRes.previewUrl || undefined,
+        });
+      } catch (err) {
+        return sendJson(res, 500, { ok: false, error: err.message });
+      }
+    }
+
+    if (req.method === "GET" && pathname === "/api/auth/verify") {
+      const store = getDefaultCreditsStore();
+      if (!store) {
+        return sendJson(res, 503, { ok: false, error: "Credits database is not configured." });
+      }
+      const token = urlObj.searchParams.get("token") || "";
+      const verified = await store.verifyMagicLink(token);
+      if (!verified) {
+        return sendJson(res, 401, { ok: false, error: "Invalid or expired sign-in link." });
+      }
+      const wantsJson = String(req.headers.accept || "").includes("application/json") || urlObj.searchParams.get("format") === "json";
+      const cookie = makeSessionCookie(verified.sessionToken, proto, false);
+      if (wantsJson) {
+        return sendJson(res, 200, { ok: true, user: verified.user, expires_at: verified.expiresAt }, { "Set-Cookie": cookie });
+      }
+      res.writeHead(302, { Location: `${baseUrl}/account`, "Set-Cookie": cookie });
+      return res.end();
+    }
+
+    if (req.method === "POST" && pathname === "/api/auth/logout") {
+      const store = getDefaultCreditsStore();
+      const cookies = parseCookies(req);
+      if (store && cookies.ak_session) {
+        await store.revokeSession(cookies.ak_session).catch(() => {});
+      }
+      return sendJson(res, 200, { ok: true }, { "Set-Cookie": makeSessionCookie("", proto, true) });
+    }
+
+    if (req.method === "GET" && pathname === "/api/account/me") {
+      const store = getDefaultCreditsStore();
+      if (!store) return sendJson(res, 503, { ok: false, error: "Credits database is not configured." });
+      const cookies = parseCookies(req);
+      const user = await store.verifySession(cookies.ak_session);
+      if (!user) return sendJson(res, 401, { ok: false, error: "Sign in required." });
+      const summary = await store.getAccountSummary(user.id);
+      return sendJson(res, 200, { ok: true, ...summary, packs: Object.values(CREDIT_PACKS) }, { "Cache-Control": "no-store" });
+    }
+
+    if (req.method === "POST" && pathname === "/api/account/keys") {
+      const store = getDefaultCreditsStore();
+      if (!store) return sendJson(res, 503, { ok: false, error: "Credits database is not configured." });
+      const cookies = parseCookies(req);
+      const user = await store.verifySession(cookies.ak_session);
+      if (!user) return sendJson(res, 401, { ok: false, error: "Sign in required." });
+      if (user.status !== "active") {
+        return sendJson(res, 403, { ok: false, error: `Account is ${user.status}.` });
+      }
+      try {
+        const body = await readJsonBody(req);
+        const created = await store.createApiKey(user.id, body?.name || "Default Key");
+        return sendJson(res, 201, { ok: true, ...created }, { "Cache-Control": "no-store" });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err.message });
+      }
+    }
+
+    if (req.method === "DELETE" && pathname.startsWith("/api/account/keys/")) {
+      const store = getDefaultCreditsStore();
+      if (!store) return sendJson(res, 503, { ok: false, error: "Credits database is not configured." });
+      const cookies = parseCookies(req);
+      const user = await store.verifySession(cookies.ak_session);
+      if (!user) return sendJson(res, 401, { ok: false, error: "Sign in required." });
+      const keyId = pathname.slice("/api/account/keys/".length).trim();
+      const revoked = await store.revokeApiKey(user.id, keyId);
+      return sendJson(res, revoked ? 200 : 404, { ok: revoked });
+    }
+
+    if (req.method === "POST" && pathname === "/api/billing/checkout") {
+      const store = getDefaultCreditsStore();
+      if (!store) return sendJson(res, 503, { ok: false, error: "Credits database is not configured." });
+      const cookies = parseCookies(req);
+      const user = await store.verifySession(cookies.ak_session);
+      if (!user) return sendJson(res, 401, { ok: false, error: "Sign in required." });
+      if (user.status !== "active") {
+        return sendJson(res, 403, { ok: false, error: `Account is ${user.status}.` });
+      }
+      try {
+        const body = await readJsonBody(req);
+        const session = await createCreemCheckout({
+          userId: user.id,
+          email: user.email,
+          packCode: String(body?.pack_code || "pack_5").trim(),
+          successUrl: `${baseUrl}/account?topup=success`,
+        });
+        return sendJson(res, 200, { ok: true, ...session });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err.message });
+      }
+    }
+
+    if (req.method === "GET" && pathname === "/api/admin/dispute-evidence") {
+      const adminKey = String(req.headers["x-api-key"] || "").trim();
+      if (!CONFIG.apiSecretKey || adminKey !== CONFIG.apiSecretKey) {
+        return sendJson(res, 401, { ok: false, error: "Admin API_SECRET_KEY required." });
+      }
+      const store = getDefaultCreditsStore();
+      if (!store) return sendJson(res, 503, { ok: false, error: "Credits database is not configured." });
+      const uid = urlObj.searchParams.get("user_id") || "";
+      if (!uid) return sendJson(res, 400, { ok: false, error: "Missing user_id query param." });
+      const evidence = await store.exportDisputeEvidence(uid);
+      return sendJson(res, 200, { ok: true, evidence });
     }
 
     // 0b. Live Telemetry & On-Chain Base USDC Wallet Dashboard: GET /stats & GET /v1/stats
@@ -3537,8 +3755,18 @@ export function createAppServer() {
       const auth = await verifyAndSettlePayment(req, `/p/${slug}`, resourceUrl, {}, customSpec);
       if (!auth.authorized) {
         await recordTelemetry("x402_challenge", `/p/${slug}`, req, `$${partner.price_usdc} USDC`);
-        return sendJson(res, auth.statusCode, auth.challenge, {
-          "PAYMENT-REQUIRED": auth.challengeHeader,
+        return sendJson(
+          res,
+          auth.statusCode,
+          auth.challenge,
+          auth.challengeHeader ? { "PAYMENT-REQUIRED": auth.challengeHeader } : {}
+        );
+      }
+      if (auth.idempotentReplay && auth.cachedResponse) {
+        return sendJson(res, 200, auth.cachedResponse, {
+          "X-Idempotent-Replay": "true",
+          "X-Credits-Charged-Usd": "0.0000",
+          "X-Credits-Remaining-Usd": formatMicroUsd(auth.balanceAfterReserveMicroUsd),
         });
       }
       try {
@@ -3551,7 +3779,7 @@ export function createAppServer() {
         });
         const sellerRatio = (partner.seller_share_pct ?? 85) / 100;
         const kioskRatio = (partner.kiosk_fee_pct ?? 15) / 100;
-        if (auth.mode === "x402") {
+        if (auth.mode === "x402" || auth.mode === "creem-credits") {
           const gross = Number(partner.price_usdc);
           partner.calls_paid = (partner.calls_paid || 0) + 1;
           partner.gross_usdc = Number(((partner.gross_usdc || 0) + gross).toFixed(6));
@@ -3564,33 +3792,44 @@ export function createAppServer() {
         } else {
           partner.calls_paid = (partner.calls_paid || 0) + 1;
         }
-        const telType = classifyAuthorizedCall(auth);
-        if (telType === "external_paid_call") {
-          recordExternalPayerMetric(auth.payer, auth.mode === "x402" ? partner.price_usdc : 0);
-        }
-        await recordTelemetry(telType, `/p/${slug}`, req, `partner:${auth.mode}`);
-        await flushTelemetryToCloud(true);
         const attestation = attestResponse(`/p/${slug}`, parsedData);
+        const responsePayload = {
+          ok: true,
+          partner_slug: slug,
+          payment_mode: auth.mode,
+          tx_hash: auth.txHash || undefined,
+          attestation,
+          data: parsedData,
+        };
         const extraHeaders = auth.settlementHeader
           ? {
               "PAYMENT-RESPONSE": auth.settlementHeader,
               "X-PAYMENT-RESPONSE": auth.settlementHeader,
             }
           : {};
-        return sendJson(
-          res,
-          200,
-          {
-            ok: true,
-            partner_slug: slug,
-            payment_mode: auth.mode,
-            tx_hash: auth.txHash || undefined,
-            attestation,
-            data: parsedData,
-          },
-          extraHeaders
-        );
+        if (auth.mode === "creem-credits" && auth.holdId && auth.creditsStore) {
+          const committed = await auth.creditsStore.commitHold({
+            holdId: auth.holdId,
+            responseCache: responsePayload,
+            requestMeta: { ip_hash: hashIp(getClientIp(req)), payload_sha256: attestation.payload_sha256 },
+          });
+          extraHeaders["X-Credits-Charged-Usd"] = formatMicroUsd(committed.chargedMicroUsd ?? auth.costMicroUsd);
+          extraHeaders["X-Credits-Remaining-Usd"] = formatMicroUsd(committed.balanceMicroUsd ?? auth.balanceAfterReserveMicroUsd);
+        }
+        const telType = classifyAuthorizedCall(auth);
+        if (telType === "external_paid_call") {
+          recordExternalPayerMetric(
+            auth.payer,
+            auth.mode === "x402" || auth.mode === "creem-credits" ? partner.price_usdc : 0
+          );
+        }
+        await recordTelemetry(telType, `/p/${slug}`, req, `partner:${auth.mode}`);
+        await flushTelemetryToCloud(true);
+        return sendJson(res, 200, responsePayload, extraHeaders);
       } catch (err) {
+        if (auth.mode === "creem-credits" && auth.holdId && auth.creditsStore) {
+          await auth.creditsStore.releaseHold({ holdId: auth.holdId }).catch(() => {});
+        }
         return sendJson(res, 502, { ok: false, error: `Upstream partner error: ${err.message}` });
       }
     }
@@ -3634,8 +3873,19 @@ export function createAppServer() {
 
       if (!auth.authorized) {
         await recordTelemetry("x402_challenge", pathname, req, `$${PRICING[pathname]?.priceUsd || "0.02"} USDC`);
-        return sendJson(res, auth.statusCode, auth.challenge, {
-          "PAYMENT-REQUIRED": auth.challengeHeader,
+        return sendJson(
+          res,
+          auth.statusCode,
+          auth.challenge,
+          auth.challengeHeader ? { "PAYMENT-REQUIRED": auth.challengeHeader } : {}
+        );
+      }
+
+      if (auth.idempotentReplay && auth.cachedResponse) {
+        return sendJson(res, 200, auth.cachedResponse, {
+          "X-Idempotent-Replay": "true",
+          "X-Credits-Charged-Usd": "0.0000",
+          "X-Credits-Remaining-Usd": formatMicroUsd(auth.balanceAfterReserveMicroUsd),
         });
       }
 
@@ -3647,6 +3897,32 @@ export function createAppServer() {
         const data = await ROUTE_HANDLERS[pathname](body, auth);
         const attestation = attestResponse(pathname, data);
 
+        const responsePayload = {
+          ...(pathname === "/v1/chat/completions" && data && typeof data === "object" ? data : {}),
+          ok: true,
+          payment_mode: auth.mode,
+          tx_hash: auth.txHash || undefined,
+          attestation,
+          data,
+        };
+
+        const extraHeaders = auth.settlementHeader
+          ? {
+              "PAYMENT-RESPONSE": auth.settlementHeader,
+              "X-PAYMENT-RESPONSE": auth.settlementHeader,
+            }
+          : {};
+
+        if (auth.mode === "creem-credits" && auth.holdId && auth.creditsStore) {
+          const committed = await auth.creditsStore.commitHold({
+            holdId: auth.holdId,
+            responseCache: responsePayload,
+            requestMeta: { ip_hash: hashIp(getClientIp(req)), payload_sha256: attestation.payload_sha256 },
+          });
+          extraHeaders["X-Credits-Charged-Usd"] = formatMicroUsd(committed.chargedMicroUsd ?? auth.costMicroUsd);
+          extraHeaders["X-Credits-Remaining-Usd"] = formatMicroUsd(committed.balanceMicroUsd ?? auth.balanceAfterReserveMicroUsd);
+        }
+
         const telType = classifyAuthorizedCall(auth);
         if (telType === "external_paid_call") {
           const paidUsd =
@@ -3654,6 +3930,8 @@ export function createAppServer() {
               ? auth.paidAmountAtomic
                 ? Number(auth.paidAmountAtomic) / 1e6
                 : Number(PRICING[pathname]?.priceUsd || 0)
+              : auth.mode === "creem-credits"
+              ? Number(auth.costMicroUsd || 0) / 1e6
               : 0;
           recordExternalPayerMetric(auth.payer, paidUsd);
         }
@@ -3664,27 +3942,11 @@ export function createAppServer() {
           auth.payer ? `${auth.mode}:${auth.payer.slice(0, 10)}` : auth.mode
         );
 
-        const extraHeaders = auth.settlementHeader
-          ? {
-              "PAYMENT-RESPONSE": auth.settlementHeader,
-              "X-PAYMENT-RESPONSE": auth.settlementHeader,
-            }
-          : {};
-
-        return sendJson(
-          res,
-          200,
-          {
-            ...(pathname === "/v1/chat/completions" && data && typeof data === "object" ? data : {}),
-            ok: true,
-            payment_mode: auth.mode,
-            tx_hash: auth.txHash || undefined,
-            attestation,
-            data,
-          },
-          extraHeaders
-        );
+        return sendJson(res, 200, responsePayload, extraHeaders);
       } catch (err) {
+        if (auth.mode === "creem-credits" && auth.holdId && auth.creditsStore) {
+          await auth.creditsStore.releaseHold({ holdId: auth.holdId }).catch(() => {});
+        }
         return sendJson(res, 400, { ok: false, error: err.message });
       }
     }
@@ -3873,7 +4135,8 @@ export function createAppServer() {
               req.headers["x-payment-signature"] ||
               args.payment_signature ||
               args.x_payment ||
-              callMeta?.["x402/payment"]
+              callMeta?.["x402/payment"] ||
+              String(req.headers["x-api-key"] || args.x_api_key || args.api_key || urlObj.searchParams.get("api_key") || "").startsWith("ak_cr_")
           );
           const auth = await verifyAndSettlePayment(
             req,
@@ -3884,10 +4147,13 @@ export function createAppServer() {
           );
 
           if (!auth.authorized && hasPaymentAttempt) {
-            await recordTelemetry("x402_challenge", mappedRoute, req, `mcp-failed-sig:${toolName}`);
-            return sendJson(res, 402, auth.challenge, {
-              "PAYMENT-REQUIRED": auth.challengeHeader,
-            });
+            await recordTelemetry("x402_challenge", mappedRoute, req, `mcp-failed-auth:${toolName}`);
+            return sendJson(
+              res,
+              auth.statusCode || 402,
+              auth.challenge,
+              auth.challengeHeader ? { "PAYMENT-REQUIRED": auth.challengeHeader } : {}
+            );
           }
 
           if (!auth.authorized) {
@@ -4048,14 +4314,30 @@ export function createAppServer() {
             );
           }
 
-          const output = await invokeHandler(args, auth, false);
+          if (auth.idempotentReplay && auth.cachedResponse) {
+            return sendJson(res, 200, auth.cachedResponse, {
+              "X-Idempotent-Replay": "true",
+              "X-Credits-Charged-Usd": "0.0000",
+              "X-Credits-Remaining-Usd": formatMicroUsd(auth.balanceAfterReserveMicroUsd),
+            });
+          }
+
+          let output;
+          try {
+            output = await invokeHandler(args, auth, false);
+          } catch (toolErr) {
+            if (auth.mode === "creem-credits" && auth.holdId && auth.creditsStore) {
+              await auth.creditsStore.releaseHold({ holdId: auth.holdId }).catch(() => {});
+            }
+            throw toolErr;
+          }
           if (partnerEntry) {
             await ensureTelemetryLoaded(false);
             const tracked = TELEMETRY.partner_tools[partnerSlug] || partnerEntry;
             TELEMETRY.partner_tools[partnerSlug] = tracked;
             const sellerRatio = (tracked.seller_share_pct ?? 85) / 100;
             const kioskRatio = (tracked.kiosk_fee_pct ?? 15) / 100;
-            if (auth.mode === "x402") {
+            if (auth.mode === "x402" || auth.mode === "creem-credits") {
               const gross = Number(tracked.price_usdc);
               tracked.calls_paid = (tracked.calls_paid || 0) + 1;
               tracked.gross_usdc = Number(((tracked.gross_usdc || 0) + gross).toFixed(6));
@@ -4070,6 +4352,21 @@ export function createAppServer() {
             }
           }
           const attestation = attestResponse(mappedRoute, output);
+          const extraHeaders = auth.settlementHeader
+            ? {
+                "PAYMENT-RESPONSE": auth.settlementHeader,
+                "X-PAYMENT-RESPONSE": auth.settlementHeader,
+              }
+            : {};
+          if (auth.mode === "creem-credits" && auth.holdId && auth.creditsStore) {
+            const committed = await auth.creditsStore.commitHold({
+              holdId: auth.holdId,
+              responseCache: null,
+              requestMeta: { ip_hash: hashIp(getClientIp(req)), mcp_tool: toolName, payload_sha256: attestation.payload_sha256 },
+            });
+            extraHeaders["X-Credits-Charged-Usd"] = formatMicroUsd(committed.chargedMicroUsd ?? auth.costMicroUsd);
+            extraHeaders["X-Credits-Remaining-Usd"] = formatMicroUsd(committed.balanceMicroUsd ?? auth.balanceAfterReserveMicroUsd);
+          }
           const telType = classifyAuthorizedCall(auth);
           if (telType === "external_paid_call") {
             const paidUsd =
@@ -4077,17 +4374,12 @@ export function createAppServer() {
                 ? auth.paidAmountAtomic
                   ? Number(auth.paidAmountAtomic) / 1e6
                   : Number(partnerEntry?.price_usdc || PRICING[mappedRoute]?.priceUsd || 0)
+                : auth.mode === "creem-credits"
+                ? Number(auth.costMicroUsd || 0) / 1e6
                 : 0;
             recordExternalPayerMetric(auth.payer, paidUsd);
           }
           await recordTelemetry(telType, mappedRoute, req, `mcp:${auth.mode}:${toolName}`);
-
-          const extraHeaders = auth.settlementHeader
-            ? {
-                "PAYMENT-RESPONSE": auth.settlementHeader,
-                "X-PAYMENT-RESPONSE": auth.settlementHeader,
-              }
-            : {};
 
           return sendJson(
             res,
