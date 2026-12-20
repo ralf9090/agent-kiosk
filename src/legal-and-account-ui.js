@@ -292,11 +292,13 @@ export function renderAccountHtml(baseUrl) {
 
           $("ledger-tbody").innerHTML = (d.recent_ledger || []).length
             ? d.recent_ledger.map((l) => {
-                const amt = (Number(l.amount_micro_usd) / 1e6).toFixed(4);
+                const rawAmt = Number(l.amount_micro_usd);
+                const sign = rawAmt > 0 ? "+" : rawAmt < 0 ? "-" : "";
+                const amt = (Math.abs(rawAmt) / 1e6).toFixed(4);
                 const bal = (Number(l.balance_after_micro_usd) / 1e6).toFixed(4);
                 return '<tr><td>' + String(l.created_at || "").slice(0, 19).replace("T", " ") + '</td><td>' +
                   l.entry_type + '</td><td><code>' + (l.route || l.external_ref || "-") + '</code></td><td>' +
-                  (Number(l.amount_micro_usd) >= 0 ? "+" : "") + "$" + amt + '</td><td>$' + bal + '</td></tr>';
+                  sign + "$" + amt + '</td><td>$' + bal + '</td></tr>';
               }).join("")
             : '<tr><td colspan="5" class="muted">No credit activity yet.</td></tr>';
         }

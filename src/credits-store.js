@@ -41,8 +41,13 @@ export function hashIp(ip) {
 }
 
 export function formatMicroUsd(microUsd) {
-  const n = Number(microUsd || 0) / MICRO_USD_PER_USD;
-  return n.toFixed(n > 0 && n < 0.01 ? 4 : 2);
+  const raw = Math.trunc(Number(microUsd || 0));
+  const abs = Math.abs(raw);
+  const sign = raw < 0 ? "-" : "";
+  const n = abs / MICRO_USD_PER_USD;
+  // Keep 4 decimals whenever there are sub-cent micro-USD digits so $4.9990 never rounds up to $5.00
+  const hasSubCent = abs % 10_000 !== 0;
+  return `${sign}${n.toFixed(hasSubCent ? 4 : 2)}`;
 }
 
 export function normalizeEmail(email) {

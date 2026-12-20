@@ -156,7 +156,15 @@ try {
 
   const meAfterPing = await (await fetch(`${base}/api/account/me`, { headers: { Cookie: sessionCookie } })).json();
   assert.equal(meAfterPing.balance_micro_usd, 4_999_000);
-  console.log("✅ 5. Exact micro-USD debit ($0.001) + Idempotency-Key zero-double-charge replay verified");
+  assert.equal(meAfterPing.balance_usd, "4.9990");
+
+  // Verify CREEM_MODE=test calls are NEVER counted as real external revenue in /stats
+  const statsDuringTest = await (await fetch(`${base}/stats`)).json();
+  assert.equal(statsDuringTest.creem_billing_mode, "test");
+  assert.equal(statsDuringTest.traffic_analysis.external_paid_calls, 1); // unchanged from baseline seed (0 test calls leaked)
+  assert.equal(statsDuringTest.traffic_analysis.external_revenue_usdc, 0.001);
+  assert.ok(statsDuringTest.traffic_analysis.internal_test_calls >= 1);
+  console.log("✅ 5. Exact micro-USD debit ($0.001), $4.9990 formatting, Idempotency-Key replay & test-revenue exclusion verified");
 
   // 6. Failed API call releases hold -> $0.00 charged
   const failCall = await fetch(`${base}/v1/web-extract`, {

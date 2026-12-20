@@ -375,7 +375,18 @@ export const TELEMETRY = {
 
 function classifyAuthorizedCall(auth) {
   if (!auth || auth.mode === "api-key") return "internal_test_call";
-  if (auth.mode === "creem-credits") return "external_paid_call";
+  if (auth.mode === "creem-credits") {
+    const isCreemLive = (process.env.CREEM_MODE || "test").trim().toLowerCase() === "live";
+    if (!isCreemLive) return "internal_test_call";
+    const ownerEmails = String(process.env.OWNER_TEST_EMAILS || "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (ownerEmails.includes(String(auth.payer || "").trim().toLowerCase())) {
+      return "internal_test_call";
+    }
+    return "external_paid_call";
+  }
   const payerLower = String(auth.payer || "").toLowerCase();
   const isOwner = payerLower && payerLower === CONFIG.payToWallet.toLowerCase();
   if (auth.mode === "prepaid-pass") {
@@ -2048,6 +2059,7 @@ export function createAppServer() {
       const statsPayload = {
         service: "Agent Kiosk",
         version: "2.6.0",
+        creem_billing_mode: (process.env.CREEM_MODE || "test").trim().toLowerCase() === "live" ? "live" : "test",
         pay_to_wallet: CONFIG.payToWallet,
         onchain_wallet: {
           base_usdc_balance: baseChain?.usdc_balance ?? 0,
