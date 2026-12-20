@@ -1,11 +1,22 @@
 /**
- * Magic Link Mailer via SMTP2GO REST API ($0 Free Forever: 1,000 emails/month, 200/day, no branding, no card)
+ * Magic Link Mailer via Mailjet Send API v3.1 ($0 Free Forever: 6,000 emails/month, 200/day, Gmail signup OK, no card)
+ * Optional fallback: SMTP2GO REST API if SMTP2GO_API_KEY is set.
  * Zero npm dependencies (uses Node built-in fetch).
  */
 
+function parseSender(rawFrom) {
+  const clean = String(rawFrom || "Agent Kiosk <noreply@adpulsespy.com>").trim();
+  const m = clean.match(/^(.+?)\s*<([^>]+)>$/);
+  if (m) return { name: m[1].trim().replace(/^["']|["']$/g, ""), email: m[2].trim() };
+  return { name: "Agent Kiosk", email: clean };
+}
+
 export async function sendMagicLinkEmail({ to, verifyUrl, expiresMinutes = 15, fetchImpl = fetch }) {
-  const apiKey = (process.env.SMTP2GO_API_KEY || "").trim();
-  const sender = (process.env.MAIL_FROM || "Agent Kiosk <noreply@adpulsespy.com>").trim();
+  const mjKey = (process.env.MAILJET_API_KEY || "").trim();
+  const mjSecret = (process.env.MAILJET_SECRET_KEY || "").trim();
+  const smtp2goKey = (process.env.SMTP2GO_API_KEY || "").trim();
+  const fromRaw = (process.env.MAIL_FROM || "Agent Kiosk <noreply@adpulsespy.com>").trim();
+  const sender = parseSender(fromRaw);
 
   const htmlBody = `
     <div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#111827;">
@@ -21,16 +32,55 @@ export async function sendMagicLinkEmail({ to, verifyUrl, expiresMinutes = 15, f
   `;
   const textBody = `Sign in to Agent Kiosk (expires in ${expiresMinutes} minutes):\n\n${verifyUrl}\n`;
 
-  if (apiKey) {
+  // Primary: Mailjet Send API v3.1 ($0 free forever: 6,000 emails/month)
+  if (mjKey && mjSecret) {
+    const auth = Buffer.from(`${mjKey}:${mjSecret}`).toString("base64");
+    const res = await fetchImpl("https://api.mailjet.com/v3.1/send", {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${auth}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        Messages: [
+          {
+            From: { Email: sender.email, Name: sender.name },
+            To: [{ Email: to }],
+            Subject: "Your Agent Kiosk sign-in link",
+            TextPart: textBody,
+            HTMLPart: htmlBody,
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    const msgStatus = data?.Messages?.[0]?.Status;
+    if (!res.ok || (msgStatus && msgStatus !== "success")) {
+      const errDetail = data?.ErrorMessage || data?.Messages?.[0]?.Errors?.[0]?.ErrorMessage || `HTTP ${res.status}`;
+      throw new Error(`Mailjet API error: ${errDetail}`);
+    }
+
+    return {
+      sent: true,
+      provider: "mailjet",
+      messageId: String(data?.Messages?.[0]?.To?.[0]?.MessageID || ""),
+    };
+  }
+
+  // Optional fallback: SMTP2GO REST API
+  if (smtp2goKey) {
     const res = await fetchImpl("https://api.smtp2go.com/v3/email/send", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-Smtp2go-Api-Key": apiKey,
+        "X-Smtp2go-Api-Key": smtp2goKey,
         Accept: "application/json",
       },
       body: JSON.stringify({
-        sender,
+        sender: fromRaw,
         to: [to],
         subject: "Your Agent Kiosk sign-in link",
         text_body: textBody,
@@ -57,6 +107,6 @@ export async function sendMagicLinkEmail({ to, verifyUrl, expiresMinutes = 15, f
     sent: false,
     provider: "unconfigured",
     previewUrl: allowPreview ? verifyUrl : null,
-    warning: "SMTP2GO_API_KEY is not configured.",
+    warning: "MAILJET_API_KEY / MAILJET_SECRET_KEY is not configured.",
   };
 }
