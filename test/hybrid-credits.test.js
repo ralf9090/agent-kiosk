@@ -45,7 +45,18 @@ try {
   // Default-deny for unknown routes
   assert.equal(getRouteGroup("/v1/unknown-future-route"), "crypto_trading");
   assert.equal(isCardCreditAllowedForRoute("/v1/unknown-future-route"), false);
-  console.log("✅ 0. Tool group separation (10 general_b2b + 16 crypto_trading = 26, default-deny) verified");
+  assert.equal(getRouteGroup("https://adpulsespy.com/v1/social-search"), "general_b2b");
+  assert.equal(isCardCreditAllowedForRoute("https://adpulsespy.com/v1/social-search"), true);
+  assert.equal(getRouteGroup("https://adpulsespy.com/v1/token-alpha"), "crypto_trading");
+  assert.equal(isCardCreditAllowedForRoute("https://adpulsespy.com/v1/token-alpha"), false);
+
+  // Verify GET /mcp toolCatalog reports exact 10 general_b2b + 16 crypto_trading
+  const mcpCatalogDoc = await (await fetch(`${base}/mcp`)).json();
+  const mcpGeneral = (mcpCatalogDoc.toolCatalog || []).filter((t) => t.toolGroup === "general_b2b" && t.cardCreditsEligible === true);
+  const mcpCrypto = (mcpCatalogDoc.toolCatalog || []).filter((t) => t.toolGroup === "crypto_trading" && t.cardCreditsEligible === false);
+  assert.equal(mcpGeneral.length, 10, `Expected 10 general_b2b in /mcp toolCatalog, got ${mcpGeneral.length}`);
+  assert.equal(mcpCrypto.length, 16, `Expected 16 crypto_trading in /mcp toolCatalog, got ${mcpCrypto.length}`);
+  console.log("✅ 0. Tool group separation (10 general_b2b + 16 crypto_trading = 26, default-deny + /mcp catalog) verified");
 
   // 1. Legal pages + /account dashboard (Creem buttons MUST be absent)
   for (const p of ["/terms", "/privacy", "/refunds", "/account"]) {

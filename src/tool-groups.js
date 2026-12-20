@@ -47,13 +47,26 @@ export const CRYPTO_TRADING_ROUTES = Object.freeze([
 const GENERAL_SET = new Set(GENERAL_B2B_ROUTES);
 const CRYPTO_SET = new Set(CRYPTO_TRADING_ROUTES);
 
+function normalizeRoutePath(routeOrUrl) {
+  const raw = String(routeOrUrl || "").trim();
+  if (!raw) return "";
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      return new URL(raw).pathname;
+    } catch {
+      return raw;
+    }
+  }
+  return raw.split("?")[0];
+}
+
 export function getRouteGroup(routePath) {
-  const clean = String(routePath || "").trim();
+  const clean = normalizeRoutePath(routePath);
   if (GENERAL_SET.has(clean)) return "general_b2b";
   if (CRYPTO_SET.has(clean)) return "crypto_trading";
   return "crypto_trading"; // Default-deny for card credits on unknown/partner routes
 }
 
 export function isCardCreditAllowedForRoute(routePath) {
-  return GENERAL_SET.has(String(routePath || "").trim());
+  return GENERAL_SET.has(normalizeRoutePath(routePath));
 }
