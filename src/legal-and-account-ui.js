@@ -1,8 +1,8 @@
 /**
- * Creem.io-compliant Legal Pages (/terms, /privacy, /refunds)
+ * Legal Pages (/terms, /privacy, /refunds)
  * and Developer Credit Account Dashboard (/account)
  */
-import { CREDIT_PACKS } from "./creem.js";
+import { GENERAL_B2B_ROUTES, CRYPTO_TRADING_ROUTES } from "./tool-groups.js";
 
 function getSupportEmail() {
   return (process.env.SUPPORT_EMAIL || "support@adpulsespy.com").trim();
@@ -79,16 +79,16 @@ export function renderTermsHtml(baseUrl) {
     baseUrl,
     bodyHtml: `
       <h1>Terms of Service</h1>
-      <p class="muted">Last updated: December 20, 2026</p>
+      <p class="muted">Last updated: December 21, 2026</p>
       <div class="card">
         <h2>1. Nature of the Service</h2>
         <p>Agent Kiosk provides read-only developer data, web extraction, security auditing, research, and market intelligence APIs (REST and Model Context Protocol / MCP) designed for software engineers and AI agents. <strong>Agent Kiosk is strictly a developer data and software tooling API.</strong> We do not operate a brokerage, cryptocurrency exchange, wallet custody service, escrow, or marketplace, and no API response constitutes financial, legal, or investment advice.</p>
 
-        <h2>2. Hybrid Payment Options &amp; Pricing</h2>
-        <p>Every one of our 26 API endpoints is transparently priced between <strong>$0.001 and $0.10 per successful call</strong>. You may pay either:</p>
+        <h2>2. Payment Options &amp; Tool Group Policy</h2>
+        <p>Every one of our 26 API endpoints is transparently priced between <strong>$0.001 and $0.10 per successful call</strong>:</p>
         <ul>
-          <li><strong>Card / Prepaid API Credits (via Creem.io):</strong> Purchase prepaid credit packs ($5, $15, or $50 USD). Creem.io acts as our Merchant of Record and handles payment processing, global sales tax/VAT, and invoicing. Credits are deducted from your balance <em>only when an API call returns HTTP 200</em>; failed upstream calls are automatically released at $0.00 cost.</li>
-          <li><strong>Pay-per-call x402 (Base USDC):</strong> Direct per-request settlement via the open x402 protocol without creating an account.</li>
+          <li><strong>Pay-per-call x402 (Base USDC) &amp; USDC Prepaid Pass:</strong> Permissionless access to all 26 endpoints (both General Data/Developer tools and Crypto/On-Chain tools) via x402 v2/v1 or <code>/v1/buy-pass</code>.</li>
+          <li><strong>Account Credit Keys (<code>ak_cr_...</code>):</strong> Strictly limited to the <strong>10 General Data &amp; Developer endpoints</strong>. Card-funded credit keys cannot access the 16 crypto, trading, swap, or arbitrage endpoints (enforced at HTTP 403). Card top-up checkout is currently paused.</li>
         </ul>
 
         <h2>3. API Credits, Expiration &amp; Acceptable Use</h2>
@@ -113,12 +113,12 @@ export function renderPrivacyHtml(baseUrl) {
     baseUrl,
     bodyHtml: `
       <h1>Privacy Policy</h1>
-      <p class="muted">Last updated: December 20, 2026</p>
+      <p class="muted">Last updated: December 21, 2026</p>
       <div class="card">
         <h2>1. Data We Collect</h2>
         <ul>
           <li><strong>Account data:</strong> Your email address for passwordless Magic Link authentication and account notices.</li>
-          <li><strong>Billing records:</strong> Order IDs, credit pack codes, and transaction status sent by our Merchant of Record, <strong>Creem.io</strong>. We never see or store your credit card number.</li>
+          <li><strong>Billing records:</strong> Order IDs, credit ledger entries, and transaction statuses when prepaid credits are used. We never see or store credit card numbers.</li>
           <li><strong>API usage ledger:</strong> Timestamp, API route called, micro-USD amount deducted, cryptographic response attestation hash, and a one-way salted SHA-256 hash of request IP for abuse prevention and dispute evidence.</li>
           <li><strong>API keys:</strong> Stored exclusively as salted HMAC-SHA256 hashes; plaintext keys are displayed once at creation and never persisted.</li>
         </ul>
@@ -127,7 +127,6 @@ export function renderPrivacyHtml(baseUrl) {
         <ul>
           <li><strong>Vercel:</strong> Serverless API hosting.</li>
           <li><strong>Neon:</strong> Managed PostgreSQL database storing accounts and credit ledgers.</li>
-          <li><strong>Creem.io:</strong> Merchant of Record for card checkout, tax compliance, and invoicing.</li>
           <li><strong>Mailjet:</strong> Transactional email delivery for Magic Link sign-in.</li>
         </ul>
 
@@ -142,39 +141,38 @@ export function renderRefundsHtml(baseUrl) {
   const supportEmail = getSupportEmail();
   return pageShell({
     title: "Refund & Dispute Policy",
-    description: "Refund Policy for Agent Kiosk prepaid API credit packs purchased via Creem.io.",
+    description: "Refund Policy for Agent Kiosk API services and prepaid credit accounts.",
     baseUrl,
     bodyHtml: `
       <h1>Refund &amp; Dispute Policy</h1>
-      <p class="muted">Last updated: December 20, 2026</p>
+      <p class="muted">Last updated: December 21, 2026</p>
       <div class="card">
-        <h2>1. 14-Day Unused Credit Refund Guarantee</h2>
-        <p>If you purchase an Agent Kiosk prepaid API credit pack ($5, $15, or $50) through Creem.io and are not satisfied, you may request a refund within <strong>14 calendar days</strong> of purchase:</p>
+        <h2>1. Current Payment Availability</h2>
+        <p>Card credit checkout is currently disabled. All 26 Agent Kiosk endpoints are available via on-chain <strong>x402 (Base USDC)</strong> and USDC Prepaid Passes (<code>/v1/buy-pass</code>). On-chain USDC settlements are final once confirmed on Base.</p>
+
+        <h2>2. Prepaid Account Credits &amp; Failed Calls</h2>
         <ul>
-          <li><strong>Unused balance (0 calls made):</strong> 100% full refund.</li>
-          <li><strong>Partially used balance:</strong> Pro-rata refund for the remaining unused credit balance on that order.</li>
-          <li><strong>Failed API calls:</strong> You are never billed for server errors or upstream failures — reserved holds are automatically returned to your balance immediately.</li>
+          <li><strong>Failed API calls:</strong> Account credit keys (<code>ak_cr_...</code>) are never billed for server errors or upstream failures — reserved holds are automatically returned to your balance immediately.</li>
+          <li><strong>Unused card credit balances:</strong> Any eligible unused prepaid card credit balance may be requested for a pro-rata refund within <strong>14 calendar days</strong> of purchase by emailing <a href="mailto:${supportEmail}">${supportEmail}</a> with your account email and order reference.</li>
         </ul>
 
-        <h2>2. How to Request a Refund</h2>
-        <p>Email <a href="mailto:${supportEmail}">${supportEmail}</a> with your account email and Creem order ID. Approved refunds are processed back to your original payment method via Creem.io within 5–10 business days, and the refunded credit amount is automatically deducted from your API balance.</p>
-
         <h2>3. Chargebacks &amp; Disputes</h2>
-        <p>Please contact us before opening a bank chargeback — we resolve valid refund requests quickly. If a chargeback/dispute is filed, the associated API account and keys are automatically frozen while verified API usage logs are submitted to Creem.io.</p>
+        <p>Please contact <a href="mailto:${supportEmail}">${supportEmail}</a> before opening a payment dispute. If a chargeback is filed, the associated API account and keys are automatically frozen while verified API usage logs are retained for review.</p>
       </div>
     `,
   });
 }
 
 export function renderAccountHtml(baseUrl) {
-  const packsJson = JSON.stringify(Object.values(CREDIT_PACKS));
+  const generalList = GENERAL_B2B_ROUTES.map((r) => `<code>${r}</code>`).join(" · ");
+  const cryptoList = CRYPTO_TRADING_ROUTES.map((r) => `<code>${r}</code>`).join(" · ");
   return pageShell({
     title: "Account & API Credits",
-    description: "Manage your Agent Kiosk API credit balance, generate ak_cr_ API keys, and top up with card via Creem.",
+    description: "Manage your Agent Kiosk developer account, ak_cr_ API keys, and credit ledger.",
     baseUrl,
     bodyHtml: `
-      <h1>Agent Kiosk — API Credits &amp; Keys</h1>
-      <p class="muted">Pay-per-call with card credits (via Creem.io) or keep using permissionless x402/USDC. Same $0.001–$0.10 pricing across all 26 endpoints; charged only on HTTP 200 success.</p>
+      <h1>Agent Kiosk — Account &amp; API Keys</h1>
+      <p class="muted">All 26 endpoints remain live via <strong>x402 (Base USDC)</strong> and <code>/v1/buy-pass</code>. Credit account keys (<code>ak_cr_...</code>) are strictly scoped to the 10 General Data &amp; Developer endpoints.</p>
 
       <div id="auth-box" class="card">
         <h2>Sign in with Magic Link</h2>
@@ -198,9 +196,12 @@ export function renderAccountHtml(baseUrl) {
           </div>
         </div>
 
-        <h2>Top Up API Credits (Card / Apple Pay / Google Pay via Creem)</h2>
-        <div class="grid" id="packs-grid"></div>
-        <p id="checkout-msg" class="muted"></p>
+        <div class="card">
+          <h2>Payment Status &amp; Endpoint Scope</h2>
+          <p class="muted" style="margin-top:0;"><strong>Card credit checkout is currently disabled.</strong> Existing accounts, API keys, and ledger history remain preserved. To call all 26 endpoints immediately, use <a href="${baseUrl}/buy" style="color:#60a5fa;">x402 (Base USDC) or Prepaid USDC Pass</a>.</p>
+          <p style="font-size:0.86rem;"><strong>General Data &amp; Developer Endpoints (10 — eligible for <code>ak_cr_...</code> credits):</strong><br/>${generalList}</p>
+          <p style="font-size:0.86rem;margin-bottom:0;" class="muted"><strong>Crypto, Trading, Swap &amp; Arbitrage Endpoints (16 — x402/USDC ONLY, blocked for card credits with HTTP 403):</strong><br/>${cryptoList}</p>
+        </div>
 
         <div class="card">
           <h2>API Keys (<code>ak_cr_...</code>)</h2>
@@ -211,7 +212,7 @@ export function renderAccountHtml(baseUrl) {
           <div id="new-key-box" style="display:none;" class="card">
             <strong class="ok">Copy your API key now — it will not be shown again:</strong>
             <pre id="new-key-val"></pre>
-            <p class="muted" style="margin:6px 0 0;">Use with header <code>X-API-KEY: ak_cr_...</code> or MCP URL <code>${baseUrl}/mcp?api_key=ak_cr_...</code></p>
+            <p class="muted" style="margin:6px 0 0;">Use with header <code>X-API-KEY: ak_cr_...</code> on the 10 General Data &amp; Developer endpoints.</p>
           </div>
           <table>
             <thead><tr><th>Name</th><th>Prefix</th><th>Created</th><th>Last Used</th><th></th></tr></thead>
@@ -220,7 +221,7 @@ export function renderAccountHtml(baseUrl) {
         </div>
 
         <div class="card">
-          <h2>Recent Credit Ledger</h2>
+          <h2>Credit Ledger History</h2>
           <table>
             <thead><tr><th>Time (UTC)</th><th>Type</th><th>Route / Ref</th><th>Amount</th><th>Balance After</th></tr></thead>
             <tbody id="ledger-tbody"></tbody>
@@ -229,35 +230,7 @@ export function renderAccountHtml(baseUrl) {
       </div>
 
       <script>
-        const PACKS = ${packsJson};
         const $ = (id) => document.getElementById(id);
-
-        function renderPacks() {
-          $("packs-grid").innerHTML = PACKS.map((p) =>
-            '<div class="card" style="margin:0;">' +
-              '<div class="pill">One-time top-up</div>' +
-              '<h3 style="margin:8px 0 4px;">' + p.label + '</h3>' +
-              '<p class="muted" style="font-size:0.86rem;min-height:42px;">' + p.approxCalls + '</p>' +
-              '<button data-pack="' + p.code + '">Buy $' + p.priceUsd + ' Credits</button>' +
-            '</div>'
-          ).join("");
-          $("packs-grid").querySelectorAll("button[data-pack]").forEach((btn) => {
-            btn.addEventListener("click", async () => {
-              $("checkout-msg").textContent = "Creating Creem checkout session...";
-              const res = await fetch("/api/billing/checkout", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ pack_code: btn.dataset.pack }),
-              });
-              const data = await res.json();
-              if (res.ok && data.checkout_url) {
-                window.location.href = data.checkout_url;
-              } else {
-                $("checkout-msg").textContent = data.error || "Checkout unavailable.";
-              }
-            });
-          });
-        }
 
         async function loadAccount() {
           const res = await fetch("/api/account/me");
@@ -342,7 +315,6 @@ export function renderAccountHtml(baseUrl) {
           loadAccount();
         });
 
-        renderPacks();
         loadAccount();
       </script>
     `,

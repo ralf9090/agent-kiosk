@@ -4,6 +4,7 @@
  */
 import crypto from "node:crypto";
 import { getDefaultCreditsStore, formatMicroUsd } from "./credits-store.js";
+import { getRouteGroup, isCardCreditAllowedForRoute } from "./tool-groups.js";
 
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString("hex");
 
@@ -944,13 +945,9 @@ export function build402Challenge(routePath, resourceUrl, customRouteSpec = null
       iconUrl: "https://agent-kiosk.vercel.app/favicon.ico",
       tags: tagsWithAttested,
     },
-    card_credits: {
-      provider: "creem.io",
-      account_url: `${new URL(resourceUrl).origin}/account`,
-      packs_usd: [5, 15, 50],
-      auth_header: "X-API-KEY: ak_cr_...",
-      note: "Pay with Credit/Debit Card, Apple Pay, or Google Pay. Charged only on HTTP 200 success.",
-    },
+    tool_group: getRouteGroup(routePath),
+    card_credits_eligible: isCardCreditAllowedForRoute(routePath),
+    card_checkout_enabled: process.env.CARD_CHECKOUT_ENABLED === "1",
     accepts: [
       {
         scheme: "exact",
@@ -1063,8 +1060,25 @@ export async function verifyAndSettlePayment(
     }
   }
 
-  // 1b. Hybrid Card Credit Account API Key (ak_cr_<prefix>_<secret>) — 2-phase atomic reserve
-  if (routePath !== "/v1/buy-pass" && providedKey && providedKey.startsWith("ak_cr_")) {
+  // 1b. Hybrid Credit Account API Key (ak_cr_<prefix>_<secret>) — strictly general_b2b routes ONLY
+  if (providedKey && providedKey.startsWith("ak_cr_")) {
+    // Hard isolation policy: crypto, trading, swap, arbitrage & buy-pass NEVER accept card-funded credit keys
+    if (!isCardCreditAllowedForRoute(routePath)) {
+      return {
+        authorized: false,
+        statusCode: 403,
+        errorCode: "crypto_route_card_credits_prohibited",
+        challenge: {
+          ok: false,
+          error_code: "crypto_route_card_credits_prohibited",
+          route: routePath,
+          tool_group: getRouteGroup(routePath),
+          error: `Endpoint '${routePath}' belongs to the crypto/trading tool group and cannot be accessed with card-funded credit keys (ak_cr_*). Use x402 (Base USDC) or an ak_live_* USDC pass instead.`,
+        },
+        challengeHeader: null,
+      };
+    }
+
     const store = getDefaultCreditsStore();
     if (!store) {
       return {

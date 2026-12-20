@@ -44,6 +44,12 @@ import {
   createCreemCheckout,
   handleCreemWebhook,
 } from "./creem.js";
+import {
+  GENERAL_B2B_ROUTES,
+  CRYPTO_TRADING_ROUTES,
+  getRouteGroup,
+  isCardCreditAllowedForRoute,
+} from "./tool-groups.js";
 import { sendMagicLinkEmail } from "./mailer.js";
 import {
   renderTermsHtml,
@@ -1878,8 +1884,15 @@ export function createAppServer() {
       return res.end(renderAccountHtml(baseUrl));
     }
 
-    // 0a-2. Hybrid Credit Account Auth, Keys, Creem Checkout & Raw-Body Webhook APIs
+    // 0a-2. Credit Account Auth, Keys, Disabled Creem Checkout & Webhook Gates
     if (req.method === "POST" && pathname === "/api/webhooks/creem") {
+      if (process.env.CREEM_ENABLED !== "1") {
+        return sendJson(res, 410, {
+          ok: false,
+          error_code: "creem_disabled",
+          error: "Creem payment integration is disabled on Agent Kiosk.",
+        });
+      }
       try {
         const rawBuf = await readRawBody(req, 1_000_000);
         const store = getDefaultCreditsStore();
@@ -1983,6 +1996,14 @@ export function createAppServer() {
     }
 
     if (req.method === "POST" && pathname === "/api/billing/checkout") {
+      if (process.env.CARD_CHECKOUT_ENABLED !== "1" || process.env.CREEM_ENABLED !== "1") {
+        return sendJson(res, 503, {
+          ok: false,
+          error_code: "card_checkout_disabled",
+          error:
+            "Card credit checkout (Creem) is disabled on Agent Kiosk. Use x402 (Base USDC) or /v1/buy-pass for all 26 endpoints.",
+        });
+      }
       const store = getDefaultCreditsStore();
       if (!store) return sendJson(res, 503, { ok: false, error: "Credits database is not configured." });
       const cookies = parseCookies(req);
@@ -2007,7 +2028,12 @@ export function createAppServer() {
 
     if (req.method === "GET" && pathname === "/api/admin/dispute-evidence") {
       const adminKey = String(req.headers["x-api-key"] || "").trim();
-      if (!CONFIG.apiSecretKey || adminKey !== CONFIG.apiSecretKey) {
+      const expected = String(CONFIG.apiSecretKey || "");
+      const okAdmin =
+        expected.length > 0 &&
+        adminKey.length === expected.length &&
+        crypto.timingSafeEqual(Buffer.from(adminKey, "utf8"), Buffer.from(expected, "utf8"));
+      if (!okAdmin) {
         return sendJson(res, 401, { ok: false, error: "Admin API_SECRET_KEY required." });
       }
       const store = getDefaultCreditsStore();
@@ -2016,6 +2042,35 @@ export function createAppServer() {
       if (!uid) return sendJson(res, 400, { ok: false, error: "Missing user_id query param." });
       const evidence = await store.exportDisputeEvidence(uid);
       return sendJson(res, 200, { ok: true, evidence });
+    }
+
+    if (req.method === "POST" && pathname === "/api/admin/credit-adjustment") {
+      const adminKey = String(req.headers["x-api-key"] || "").trim();
+      const expected = String(CONFIG.apiSecretKey || "");
+      const okAdmin =
+        expected.length > 0 &&
+        adminKey.length === expected.length &&
+        crypto.timingSafeEqual(Buffer.from(adminKey, "utf8"), Buffer.from(expected, "utf8"));
+      if (!okAdmin) {
+        return sendJson(res, 401, { ok: false, error: "Admin API_SECRET_KEY required." });
+      }
+      const store = getDefaultCreditsStore();
+      if (!store) return sendJson(res, 503, { ok: false, error: "Credits database is not configured." });
+      try {
+        const body = await readJsonBody(req);
+        const result = await store.resetBalanceAppendOnly({
+          email: body?.email,
+          externalRef: body?.external_ref,
+          reason: body?.reason || "admin_test_balance_reset",
+          metadata: body?.metadata || {},
+        });
+        if (result.userNotFound) {
+          return sendJson(res, 404, { ok: false, error: "User not found." });
+        }
+        return sendJson(res, 200, { ok: true, ...result });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err.message });
+      }
     }
 
     // 0b. Live Telemetry & On-Chain Base USDC Wallet Dashboard: GET /stats & GET /v1/stats
@@ -2059,7 +2114,16 @@ export function createAppServer() {
       const statsPayload = {
         service: "Agent Kiosk",
         version: "2.6.0",
-        creem_billing_mode: (process.env.CREEM_MODE || "test").trim().toLowerCase() === "live" ? "live" : "test",
+        creem_enabled: process.env.CREEM_ENABLED === "1",
+        card_checkout_enabled: process.env.CARD_CHECKOUT_ENABLED === "1",
+        creem_billing_mode: process.env.CREEM_ENABLED === "1"
+          ? ((process.env.CREEM_MODE || "test").trim().toLowerCase() === "live" ? "live" : "test")
+          : "disabled",
+        tool_groups: {
+          general_b2b_count: GENERAL_B2B_ROUTES.length,
+          crypto_trading_count: CRYPTO_TRADING_ROUTES.length,
+          card_credits_restricted_to: "general_b2b",
+        },
         pay_to_wallet: CONFIG.payToWallet,
         onchain_wallet: {
           base_usdc_balance: baseChain?.usdc_balance ?? 0,
@@ -3996,12 +4060,17 @@ export function createAppServer() {
         },
         toolsCount: ALL_MCP_TOOLS.length,
         tools: ALL_MCP_TOOLS.map((t) => t.name),
-        toolCatalog: ALL_MCP_TOOLS.map((t) => ({
-          name: t.name,
-          endpoint: t._meta?.x402?.endpoint || null,
-          priceUsd: t._meta?.x402?.priceUsd || null,
-          paymentRequired: t._meta?.x402?.paymentRequired ?? true,
-        })),
+        toolCatalog: ALL_MCP_TOOLS.map((t) => {
+          const ep = t._meta?.x402?.endpoint || null;
+          return {
+            name: t.name,
+            endpoint: ep,
+            toolGroup: ep ? getRouteGroup(ep) : "general_b2b",
+            cardCreditsEligible: ep ? isCardCreditAllowedForRoute(ep) : false,
+            priceUsd: t._meta?.x402?.priceUsd || null,
+            paymentRequired: t._meta?.x402?.paymentRequired ?? true,
+          };
+        }),
       });
     }
 
@@ -4141,6 +4210,7 @@ export function createAppServer() {
                 executePartnerTool(partnerSlug, callArgs, { previewOnly, reqMethod: "POST" })
             : (callArgs, callAuth) => ROUTE_HANDLERS[mappedRoute](callArgs, callAuth);
 
+          const bearerAuth = String(req.headers["authorization"] || "").trim();
           const hasPaymentAttempt = Boolean(
             req.headers["payment-signature"] ||
               req.headers["x-payment"] ||
@@ -4148,7 +4218,8 @@ export function createAppServer() {
               args.payment_signature ||
               args.x_payment ||
               callMeta?.["x402/payment"] ||
-              String(req.headers["x-api-key"] || args.x_api_key || args.api_key || urlObj.searchParams.get("api_key") || "").startsWith("ak_cr_")
+              String(req.headers["x-api-key"] || args.x_api_key || args.api_key || urlObj.searchParams.get("api_key") || "").startsWith("ak_cr_") ||
+              /^Bearer\s+ak_cr_/i.test(bearerAuth)
           );
           const auth = await verifyAndSettlePayment(
             req,
@@ -4158,7 +4229,7 @@ export function createAppServer() {
             customSpec
           );
 
-          if (!auth.authorized && hasPaymentAttempt) {
+          if (!auth.authorized && (hasPaymentAttempt || auth.errorCode === "crypto_route_card_credits_prohibited")) {
             await recordTelemetry("x402_challenge", mappedRoute, req, `mcp-failed-auth:${toolName}`);
             return sendJson(
               res,

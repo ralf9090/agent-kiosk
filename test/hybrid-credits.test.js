@@ -4,6 +4,9 @@ import crypto from "node:crypto";
 process.env.NODE_ENV = "test";
 process.env.API_SECRET_KEY = "test-admin-secret";
 process.env.CREDITS_ALLOW_MEMORY_STORE = "1";
+// By default in Faz 1, Creem is DISABLED (CREEM_ENABLED unset, CARD_CHECKOUT_ENABLED unset)
+delete process.env.CREEM_ENABLED;
+delete process.env.CARD_CHECKOUT_ENABLED;
 process.env.CREEM_MODE = "test";
 process.env.CREEM_WEBHOOK_SECRET = "whsec_test_hybrid_secret_123456";
 process.env.CREEM_PRODUCT_PACK_5 = "prod_pack_5_test";
@@ -11,6 +14,9 @@ process.env.CREEM_PRODUCT_PACK_15 = "prod_pack_15_test";
 process.env.CREEM_PRODUCT_PACK_50 = "prod_pack_50_test";
 
 const { createMemoryCreditsStore, resetDefaultCreditsStoreForTest } = await import("../src/credits-store.js");
+const { GENERAL_B2B_ROUTES, CRYPTO_TRADING_ROUTES, getRouteGroup, isCardCreditAllowedForRoute } = await import("../src/tool-groups.js");
+const { handleCreemWebhook } = await import("../src/creem.js");
+
 const memStore = createMemoryCreditsStore();
 resetDefaultCreditsStoreForTest(memStore);
 
@@ -25,16 +31,36 @@ function signCreem(rawStr) {
 }
 
 try {
-  // 1. Creem-compliant legal pages + /account
+  // 0. Tool Group Separation Integrity (10 General B2B + 16 Crypto Trading = 26 routes, zero overlap)
+  assert.equal(GENERAL_B2B_ROUTES.length, 10, "Expected exactly 10 general_b2b routes");
+  assert.equal(CRYPTO_TRADING_ROUTES.length, 16, "Expected exactly 16 crypto_trading routes");
+  for (const r of GENERAL_B2B_ROUTES) {
+    assert.equal(getRouteGroup(r), "general_b2b");
+    assert.equal(isCardCreditAllowedForRoute(r), true);
+  }
+  for (const r of CRYPTO_TRADING_ROUTES) {
+    assert.equal(getRouteGroup(r), "crypto_trading");
+    assert.equal(isCardCreditAllowedForRoute(r), false);
+  }
+  // Default-deny for unknown routes
+  assert.equal(getRouteGroup("/v1/unknown-future-route"), "crypto_trading");
+  assert.equal(isCardCreditAllowedForRoute("/v1/unknown-future-route"), false);
+  console.log("✅ 0. Tool group separation (10 general_b2b + 16 crypto_trading = 26, default-deny) verified");
+
+  // 1. Legal pages + /account dashboard (Creem buttons MUST be absent)
   for (const p of ["/terms", "/privacy", "/refunds", "/account"]) {
     const r = await fetch(`${base}${p}`);
     assert.equal(r.status, 200, `${p} must return 200`);
     const html = await r.text();
     assert.ok(html.includes("Agent Kiosk"), `${p} should include brand`);
+    assert.ok(!html.includes("Creem.io"), `${p} must NOT advertise Creem.io`);
   }
-  console.log("✅ 1. Legal pages (/terms, /privacy, /refunds) and /account dashboard verified");
+  const accountHtml = await (await fetch(`${base}/account`)).text();
+  assert.ok(!accountHtml.includes("/api/billing/checkout"), "/account must not wire Creem checkout button");
+  assert.ok(accountHtml.includes("Card credit checkout is currently disabled"), "/account must state checkout disabled");
+  console.log("✅ 1. Legal pages (/terms, /privacy, /refunds) and /account (Creem buttons removed) verified");
 
-  // 2. Passwordless Magic Link sign-in + single-use token enforcement
+  // 2. Creem endpoints hard-disabled by default (503 checkout, 410 webhook)
   const mlRes = await fetch(`${base}/api/auth/magic-link`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -54,9 +80,27 @@ try {
   // Replay of same magic link must fail with 401
   const mlReplay = await fetch(`${mlBody.preview_url}&format=json`);
   assert.equal(mlReplay.status, 401);
-  console.log("✅ 2. Magic Link auth + HttpOnly session + single-use token verified");
 
-  // 3. Create ak_cr_ API key & verify insufficient credits -> HTTP 402 with x402 + card_credits
+  const checkoutDisabledRes = await fetch(`${base}/api/billing/checkout`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Cookie: sessionCookie },
+    body: JSON.stringify({ pack_code: "pack_5" }),
+  });
+  assert.equal(checkoutDisabledRes.status, 503);
+  const checkoutDisabledJson = await checkoutDisabledRes.json();
+  assert.equal(checkoutDisabledJson.error_code, "card_checkout_disabled");
+
+  const webhookDisabledRes = await fetch(`${base}/api/webhooks/creem`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "creem-signature": "0".repeat(64) },
+    body: JSON.stringify({ id: "evt_disabled", eventType: "checkout.completed", object: {} }),
+  });
+  assert.equal(webhookDisabledRes.status, 410);
+  const webhookDisabledJson = await webhookDisabledRes.json();
+  assert.equal(webhookDisabledJson.error_code, "creem_disabled");
+  console.log("✅ 2. Magic Link auth + Creem endpoints disabled by default (503 checkout / 410 webhook) verified");
+
+  // 3. Create ak_cr_ API key & verify HTTP 402 challenge shape (no active Creem CTA, includes tool_group)
   const keyRes = await fetch(`${base}/api/account/keys`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Cookie: sessionCookie },
@@ -75,10 +119,14 @@ try {
   assert.equal(emptyCall.status, 402);
   const emptyJson = await emptyCall.json();
   assert.equal(emptyJson.error_code, "insufficient_credits");
-  assert.ok(emptyJson.card_credits && emptyJson.accepts?.length > 0);
-  console.log("✅ 3. ak_cr_ API key creation + HTTP 402 insufficient_credits hybrid fallback verified");
+  assert.equal(emptyJson.tool_group, "general_b2b");
+  assert.equal(emptyJson.card_credits_eligible, true);
+  assert.equal(emptyJson.card_checkout_enabled, false);
+  assert.equal(emptyJson.card_credits, undefined);
+  assert.ok(emptyJson.accepts?.length > 0);
+  console.log("✅ 3. ak_cr_ key creation + HTTP 402 insufficient_credits metadata verified");
 
-  // 4. Creem Webhook: invalid signature -> 401; valid checkout.completed -> +$5.00; duplicate -> ignored
+  // 4. Credit funding via store + Webhook handler unit regression (raw HMAC + duplicate guard)
   const checkoutPayload = JSON.stringify({
     id: "evt_checkout_001",
     eventType: "checkout.completed",
@@ -92,39 +140,63 @@ try {
     },
   });
 
-  const badSigRes = await fetch(`${base}/api/webhooks/creem`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "creem-signature": "0".repeat(64) },
-    body: checkoutPayload,
-  });
-  assert.equal(badSigRes.status, 401);
+  const badSigWh = await handleCreemWebhook(Buffer.from(checkoutPayload, "utf8"), { "creem-signature": "0".repeat(64) }, memStore);
+  assert.equal(badSigWh.statusCode, 401);
 
   const goodSig = signCreem(checkoutPayload);
-  const okWh = await fetch(`${base}/api/webhooks/creem`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "creem-signature": goodSig },
-    body: checkoutPayload,
-  });
-  assert.equal(okWh.status, 200);
-  const okWhData = await okWh.json();
-  assert.equal(okWhData.applied, true);
-  assert.equal(okWhData.balanceMicroUsd, 5_000_000);
+  const okWh = await handleCreemWebhook(Buffer.from(checkoutPayload, "utf8"), { "creem-signature": goodSig }, memStore);
+  assert.equal(okWh.statusCode, 200);
+  assert.equal(okWh.body.applied, true);
+  assert.equal(okWh.body.balanceMicroUsd, 5_000_000);
 
-  // Duplicate webhook retry must NOT double-credit
-  const dupWh = await fetch(`${base}/api/webhooks/creem`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "creem-signature": goodSig },
-    body: checkoutPayload,
-  });
-  assert.equal(dupWh.status, 200);
-  const dupWhData = await dupWh.json();
-  assert.equal(dupWhData.duplicate, true);
+  const dupWh = await handleCreemWebhook(Buffer.from(checkoutPayload, "utf8"), { "creem-signature": goodSig }, memStore);
+  assert.equal(dupWh.statusCode, 200);
+  assert.equal(dupWh.body.duplicate, true);
 
   const meAfterTopup = await (await fetch(`${base}/api/account/me`, { headers: { Cookie: sessionCookie } })).json();
   assert.equal(meAfterTopup.balance_micro_usd, 5_000_000);
-  console.log("✅ 4. Creem raw-body HMAC webhook + $5.00 credit top-up + duplicate retry protection verified");
+  console.log("✅ 4. Credit ledger top-up + HMAC signature & duplicate webhook unit guard verified");
 
-  // 5. Successful call deducts exact micro-USD ($0.001 = 1000) + Idempotency-Key prevents double charge
+  // 5. HARD SECURITY GATE: ALL 16/16 crypto/trading/swap/arbitrage/partner routes BLOCK funded ak_cr_* with HTTP 403 & $0 deducted
+  for (const cryptoRoute of CRYPTO_TRADING_ROUTES) {
+    const r = await fetch(`${base}${cryptoRoute}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-API-KEY": apiKey },
+      body: JSON.stringify({ query: "ETH", token: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" }),
+    });
+    assert.equal(r.status, 403, `Expected HTTP 403 for ak_cr_* on crypto route ${cryptoRoute}, got ${r.status}`);
+    const body = await r.json();
+    assert.equal(body.error_code, "crypto_route_card_credits_prohibited", `Wrong error_code on ${cryptoRoute}`);
+    assert.equal(body.tool_group, "crypto_trading", `Wrong tool_group on ${cryptoRoute}`);
+  }
+
+  // Also test MCP JSON-RPC tools/call with funded ak_cr_* (both X-API-KEY and Authorization: Bearer) on crypto tools
+  for (const authHeader of [
+    { "X-API-KEY": apiKey },
+    { Authorization: `Bearer ${apiKey}` },
+  ]) {
+    const mcpBlocked = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeader },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "token_alpha", arguments: { query: "AERO" } },
+      }),
+    });
+    assert.equal(mcpBlocked.status, 403, "MCP tools/call for crypto tool with ak_cr_* MUST return 403 (never fall back to free trial)");
+    const mcpBlockedBody = await mcpBlocked.json();
+    assert.equal(mcpBlockedBody.error_code, "crypto_route_card_credits_prohibited");
+  }
+
+  // Confirm $0.00 deducted after all 16 REST + 2 MCP blocked attempts
+  const meAfterBlocked = await (await fetch(`${base}/api/account/me`, { headers: { Cookie: sessionCookie } })).json();
+  assert.equal(meAfterBlocked.balance_micro_usd, 5_000_000, "Blocked crypto calls must NEVER deduct credits");
+  assert.equal(meAfterBlocked.reserved_micro_usd, 0);
+  console.log("✅ 5. ALL 16/16 crypto/trading/partner routes + MCP tools/call strictly blocked (HTTP 403, $0 deducted) verified");
+
+  // 6. Successful general_b2b call deducts exact micro-USD ($0.001 = 1000) + Idempotency-Key prevents double charge
   const ping1 = await fetch(`${base}/v1/ping`, {
     method: "POST",
     headers: {
@@ -158,15 +230,19 @@ try {
   assert.equal(meAfterPing.balance_micro_usd, 4_999_000);
   assert.equal(meAfterPing.balance_usd, "4.9990");
 
-  // Verify CREEM_MODE=test calls are NEVER counted as real external revenue in /stats
+  // Verify /stats telemetry flags and test-revenue exclusion
   const statsDuringTest = await (await fetch(`${base}/stats`)).json();
-  assert.equal(statsDuringTest.creem_billing_mode, "test");
-  assert.equal(statsDuringTest.traffic_analysis.external_paid_calls, 1); // unchanged from baseline seed (0 test calls leaked)
+  assert.equal(statsDuringTest.creem_enabled, false);
+  assert.equal(statsDuringTest.card_checkout_enabled, false);
+  assert.equal(statsDuringTest.creem_billing_mode, "disabled");
+  assert.equal(statsDuringTest.tool_groups.general_b2b_count, 10);
+  assert.equal(statsDuringTest.tool_groups.crypto_trading_count, 16);
+  assert.equal(statsDuringTest.traffic_analysis.external_paid_calls, 1);
   assert.equal(statsDuringTest.traffic_analysis.external_revenue_usdc, 0.001);
   assert.ok(statsDuringTest.traffic_analysis.internal_test_calls >= 1);
-  console.log("✅ 5. Exact micro-USD debit ($0.001), $4.9990 formatting, Idempotency-Key replay & test-revenue exclusion verified");
+  console.log("✅ 6. General B2B debit ($0.001), Idempotency-Key replay, /stats tool_groups & test-revenue exclusion verified");
 
-  // 6. Failed API call releases hold -> $0.00 charged
+  // 7. Failed API call releases hold -> $0.00 charged
   const failCall = await fetch(`${base}/v1/web-extract`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-API-KEY": apiKey },
@@ -176,9 +252,9 @@ try {
   const meAfterFail = await (await fetch(`${base}/api/account/me`, { headers: { Cookie: sessionCookie } })).json();
   assert.equal(meAfterFail.balance_micro_usd, 4_999_000);
   assert.equal(meAfterFail.reserved_micro_usd, 0);
-  console.log("✅ 6. Failed API call atomic hold release ($0.00 charged) verified");
+  console.log("✅ 7. Failed API call atomic hold release ($0.00 charged) verified");
 
-  // 7. 10 concurrent calls against $0.003 balance -> strictly 3 succeed, 7 return 402, balance = 0
+  // 8. 10 concurrent calls against $0.003 balance -> strictly 3 succeed, 7 return 402, balance = 0
   const raceUser = await memStore.createUserOrFind("race@example.com");
   await memStore.applyCreemTopup({
     eventId: "evt_race_topup",
@@ -187,7 +263,7 @@ try {
     userId: raceUser.id,
     packCode: "pack_5",
     grossAmountCents: 1,
-    creditMicroUsd: 3_000, // exactly 3 x /v1/ping
+    creditMicroUsd: 3_000,
   });
   const raceKey = (await memStore.createApiKey(raceUser.id, "race-key")).api_key;
   const raceRes = await Promise.all(
@@ -199,16 +275,14 @@ try {
       })
     )
   );
-  const okCount = raceRes.filter((r) => r.status === 200).length;
-  const payCount = raceRes.filter((r) => r.status === 402).length;
-  assert.equal(okCount, 3);
-  assert.equal(payCount, 7);
+  assert.equal(raceRes.filter((r) => r.status === 200).length, 3);
+  assert.equal(raceRes.filter((r) => r.status === 402).length, 7);
   const raceSummary = await memStore.getAccountSummary(raceUser.id);
   assert.equal(raceSummary.balance_micro_usd, 0);
   assert.equal(raceSummary.reserved_micro_usd, 0);
-  console.log("✅ 7. Concurrency stress test (10 parallel calls on $0.003 -> 3 OK, 7x 402, 0 overdraft) verified");
+  console.log("✅ 8. Concurrency stress test (10 parallel calls on $0.003 -> 3 OK, 7x 402, 0 overdraft) verified");
 
-  // 8. Crash recovery: expired hold auto-released on next check
+  // 9. Crash recovery: expired hold auto-released on next check
   await memStore.applyCreemTopup({
     eventId: "evt_exp_topup",
     payloadSha256: "def",
@@ -222,46 +296,35 @@ try {
     userId: raceUser.id,
     route: "/v1/web-extract",
     costMicroUsd: 10_000,
-    holdTtlSec: -1, // already expired
+    holdTtlSec: -1,
   });
   assert.equal(stale.status, "reserved");
   const recovered = await memStore.getAccountSummary(raceUser.id);
   assert.equal(recovered.balance_micro_usd, 10_000);
   assert.equal(recovered.reserved_micro_usd, 0);
-  console.log("✅ 8. Stale hold crash-recovery auto-release verified");
+  console.log("✅ 9. Stale hold crash-recovery auto-release verified");
 
-  // 9. Partial refund ($2.00) clawback + abusive full refund (> remaining balance) -> suspended_refund_abuse
+  // 10. Partial refund clawback + abusive full refund suspension (unit regression on handleCreemWebhook)
   const partialRefundPayload = JSON.stringify({
     id: "evt_refund_partial_001",
     eventType: "refund.created",
     object: { id: "ref_001", order_id: "ord_test_001", refund_amount: 200 },
   });
-  const prRes = await fetch(`${base}/api/webhooks/creem`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "creem-signature": signCreem(partialRefundPayload) },
-    body: partialRefundPayload,
-  });
-  assert.equal(prRes.status, 200);
-  const prData = await prRes.json();
-  assert.equal(prData.deductedMicroUsd, 2_000_000);
-  assert.equal(prData.suspended, false);
-  assert.equal(prData.balanceMicroUsd, 2_999_000);
+  const pr = await handleCreemWebhook(Buffer.from(partialRefundPayload, "utf8"), { "creem-signature": signCreem(partialRefundPayload) }, memStore);
+  assert.equal(pr.statusCode, 200);
+  assert.equal(pr.body.deductedMicroUsd, 2_000_000);
+  assert.equal(pr.body.suspended, false);
+  assert.equal(pr.body.balanceMicroUsd, 2_999_000);
 
-  // Remaining $3.00 refund while only $2.999 left -> $0.001 deficit -> suspended_refund_abuse -> 403
   const fullRefundPayload = JSON.stringify({
     id: "evt_refund_full_002",
     eventType: "refund.created",
     object: { id: "ref_002", order_id: "ord_test_001", refund_amount: 300 },
   });
-  const frRes = await fetch(`${base}/api/webhooks/creem`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "creem-signature": signCreem(fullRefundPayload) },
-    body: fullRefundPayload,
-  });
-  assert.equal(frRes.status, 200);
-  const frData = await frRes.json();
-  assert.equal(frData.suspended, true);
-  assert.equal(frData.deficitMicroUsd, 1_000);
+  const fr = await handleCreemWebhook(Buffer.from(fullRefundPayload, "utf8"), { "creem-signature": signCreem(fullRefundPayload) }, memStore);
+  assert.equal(fr.statusCode, 200);
+  assert.equal(fr.body.suspended, true);
+  assert.equal(fr.body.deficitMicroUsd, 1_000);
 
   const blockedAfterRefund = await fetch(`${base}/v1/ping`, {
     method: "POST",
@@ -269,9 +332,9 @@ try {
     body: JSON.stringify({ message: "should-block" }),
   });
   assert.equal(blockedAfterRefund.status, 403);
-  console.log("✅ 9. Partial refund clawback + refund-abuse account suspension (403) verified");
+  console.log("✅ 10. Partial refund clawback + refund-abuse account suspension (403) verified");
 
-  // 10. Dispute / chargeback freezes account immediately + Admin evidence export works
+  // 11. Dispute freeze + Admin evidence export + Key revocation (401)
   const dispUser = await memStore.createUserOrFind("dispute@example.com");
   const dispKey = (await memStore.createApiKey(dispUser.id, "disp-key")).api_key;
   const dispTopupPayload = JSON.stringify({
@@ -284,11 +347,8 @@ try {
       metadata: { user_id: dispUser.id, pack_code: "pack_5" },
     },
   });
-  await fetch(`${base}/api/webhooks/creem`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "creem-signature": signCreem(dispTopupPayload) },
-    body: dispTopupPayload,
-  });
+  await handleCreemWebhook(Buffer.from(dispTopupPayload, "utf8"), { "creem-signature": signCreem(dispTopupPayload) }, memStore);
+
   const dispCall = await fetch(`${base}/v1/ping`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-API-KEY": dispKey },
@@ -301,12 +361,8 @@ try {
     eventType: "dispute.created",
     object: { id: "dsp_001", order_id: "ord_disp_001" },
   });
-  const dspRes = await fetch(`${base}/api/webhooks/creem`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "creem-signature": signCreem(disputePayload) },
-    body: disputePayload,
-  });
-  assert.equal(dspRes.status, 200);
+  const dsp = await handleCreemWebhook(Buffer.from(disputePayload, "utf8"), { "creem-signature": signCreem(disputePayload) }, memStore);
+  assert.equal(dsp.statusCode, 200);
 
   const blockedAfterDispute = await fetch(`${base}/v1/ping`, {
     method: "POST",
@@ -323,9 +379,7 @@ try {
   assert.equal(evData.evidence.user.status, "frozen_dispute");
   assert.equal(evData.evidence.verified_api_usage.length, 1);
   assert.ok(evData.evidence.verified_api_usage[0].request_meta.payload_sha256);
-  console.log("✅ 10. Dispute/chargeback instant freeze + verified usage evidence export verified");
 
-  // 11. Key revocation -> immediate 401
   const revRes = await fetch(`${base}/api/account/keys/${keyData.id}`, {
     method: "DELETE",
     headers: { Cookie: sessionCookie },
@@ -337,9 +391,46 @@ try {
     body: JSON.stringify({ message: "revoked" }),
   });
   assert.equal(afterRev.status, 401);
-  console.log("✅ 11. API key revocation (401) verified");
+  console.log("✅ 11. Dispute freeze + verified evidence export + API key revocation (401) verified");
 
-  console.log("\n🎉 ALL 11/11 HYBRID CREDITS & CREEM WEBHOOK TESTS PASSED!");
+  // 12. Append-only admin test-balance reset (preserves ALL ledger rows, idempotent, requires API_SECRET_KEY)
+  const unauthAdj = await fetch(`${base}/api/admin/credit-adjustment`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-API-KEY": "wrong-secret" },
+    body: JSON.stringify({ email: "race@example.com", external_ref: "test-reset:001" }),
+  });
+  assert.equal(unauthAdj.status, 401);
+
+  const adjRes = await fetch(`${base}/api/admin/credit-adjustment`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-API-KEY": "test-admin-secret" },
+    body: JSON.stringify({
+      email: "race@example.com",
+      external_ref: "test-reset:001",
+      reason: "Reset Creem test balance without deleting ledger history",
+    }),
+  });
+  assert.equal(adjRes.status, 200);
+  const adjData = await adjRes.json();
+  assert.equal(adjData.applied, true);
+  assert.equal(adjData.previous_balance_micro_usd, 10_000);
+  assert.equal(adjData.balance_micro_usd, 0);
+  assert.equal(adjData.adjustment_entry.entry_type, "admin_adjustment");
+  assert.equal(adjData.adjustment_entry.amount_micro_usd, -10_000);
+  assert.ok(adjData.ledger_count >= 6, "All prior ledger rows MUST remain preserved (append-only)");
+
+  // Re-running with same external_ref must be idempotent
+  const adjDup = await fetch(`${base}/api/admin/credit-adjustment`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-API-KEY": "test-admin-secret" },
+    body: JSON.stringify({ email: "race@example.com", external_ref: "test-reset:001" }),
+  });
+  assert.equal(adjDup.status, 200);
+  const adjDupData = await adjDup.json();
+  assert.equal(adjDupData.duplicate, true);
+  console.log("✅ 12. Append-only admin balance reset (0 rows deleted, idempotent, 401 guarded) verified");
+
+  console.log("\n🎉 ALL 13/13 FAZ 1 ISOLATION, SECURITY & HYBRID CREDITS TESTS PASSED!");
 } finally {
   server.close();
 }

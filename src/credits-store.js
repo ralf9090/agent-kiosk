@@ -616,6 +616,77 @@ export function createPostgresCreditsStore(connectionString) {
       });
     },
 
+    async resetBalanceAppendOnly({ email, externalRef, reason = "admin_test_balance_reset", metadata = {} }) {
+      const normalizedEmail = String(email || "").trim().toLowerCase();
+      const cleanRef = String(externalRef || "").trim();
+      if (!normalizedEmail || !cleanRef) {
+        throw new Error("email and externalRef are required");
+      }
+      return withTx(async (c) => {
+        const uRes = await c.query(`SELECT id, email, status FROM users WHERE email = $1`, [normalizedEmail]);
+        if (uRes.rows.length === 0) return { applied: false, userNotFound: true };
+        const user = uRes.rows[0];
+
+        const existingRef = await c.query(
+          `SELECT id, entry_type, amount_micro_usd, balance_after_micro_usd, external_ref FROM credit_ledger WHERE external_ref = $1`,
+          [cleanRef]
+        );
+        if (existingRef.rows.length > 0) {
+          const cur = await c.query(`SELECT balance_micro_usd, reserved_micro_usd FROM credit_accounts WHERE user_id = $1`, [user.id]);
+          const cnt = await c.query(`SELECT COUNT(*)::int AS ledger_count FROM credit_ledger WHERE user_id = $1`, [user.id]);
+          return {
+            applied: false,
+            duplicate: true,
+            user_id: user.id,
+            email: user.email,
+            balance_micro_usd: Number(cur.rows[0]?.balance_micro_usd || 0),
+            reserved_micro_usd: Number(cur.rows[0]?.reserved_micro_usd || 0),
+            ledger_count: cnt.rows[0]?.ledger_count || 0,
+            adjustment_entry: existingRef.rows[0],
+          };
+        }
+
+        await reapExpiredHoldsTx(c, user.id);
+
+        const accRes = await c.query(
+          `SELECT balance_micro_usd, reserved_micro_usd FROM credit_accounts WHERE user_id = $1 FOR UPDATE`,
+          [user.id]
+        );
+        const prevBalance = Number(accRes.rows[0]?.balance_micro_usd || 0);
+        const prevReserved = Number(accRes.rows[0]?.reserved_micro_usd || 0);
+
+        await c.query(
+          `UPDATE credit_accounts SET balance_micro_usd = 0, reserved_micro_usd = 0, updated_at = NOW() WHERE user_id = $1`,
+          [user.id]
+        );
+
+        const delta = -prevBalance;
+        const ins = await c.query(
+          `INSERT INTO credit_ledger (user_id, entry_type, amount_micro_usd, balance_after_micro_usd, external_ref, request_meta)
+           VALUES ($1, 'admin_adjustment', $2, 0, $3, $4)
+           RETURNING id, entry_type, amount_micro_usd, balance_after_micro_usd, external_ref, created_at`,
+          [user.id, delta, cleanRef, JSON.stringify({ reason, prev_balance_micro_usd: prevBalance, prev_reserved_micro_usd: prevReserved, ...metadata })]
+        );
+
+        const ledgerRes = await c.query(
+          `SELECT id, entry_type, route, amount_micro_usd, balance_after_micro_usd, external_ref, created_at
+           FROM credit_ledger WHERE user_id = $1 ORDER BY id ASC`,
+          [user.id]
+        );
+        return {
+          applied: true,
+          user_id: user.id,
+          email: user.email,
+          previous_balance_micro_usd: prevBalance,
+          balance_micro_usd: 0,
+          reserved_micro_usd: 0,
+          adjustment_entry: ins.rows[0],
+          ledger_count: ledgerRes.rows.length,
+          ledger_rows: ledgerRes.rows,
+        };
+      });
+    },
+
     async getAccountSummary(userId) {
       await withTx((c) => reapExpiredHoldsTx(c, userId));
       const [uRes, accRes, keysRes, ledgerRes, ordersRes] = await Promise.all([
@@ -1083,6 +1154,59 @@ export function createMemoryCreditsStore() {
         });
       }
       return { applied: true, userId: ord.user_id, frozen: true };
+    },
+
+    async resetBalanceAppendOnly({ email, externalRef, reason = "admin_test_balance_reset", metadata = {} }) {
+      const normalizedEmail = String(email || "").trim().toLowerCase();
+      const cleanRef = String(externalRef || "").trim();
+      if (!normalizedEmail || !cleanRef) throw new Error("email and externalRef are required");
+      const u = usersByEmail.get(normalizedEmail);
+      if (!u) return { applied: false, userNotFound: true };
+      const uid = u.id;
+      const acc = accounts.get(uid);
+      if (ledgerByExtRef.has(cleanRef)) {
+        const existing = ledger.find((l) => l.external_ref === cleanRef) || null;
+        return {
+          applied: false,
+          duplicate: true,
+          user_id: uid,
+          email: u.email,
+          balance_micro_usd: acc.balance_micro_usd,
+          reserved_micro_usd: acc.reserved_micro_usd,
+          ledger_count: ledger.filter((l) => l.user_id === uid).length,
+          adjustment_entry: existing,
+        };
+      }
+      reapExpired(uid);
+      const prevBalance = acc.balance_micro_usd;
+      acc.balance_micro_usd = 0;
+      acc.reserved_micro_usd = 0;
+      ledgerByExtRef.add(cleanRef);
+      const entry = {
+        id: ledger.length + 1,
+        user_id: uid,
+        entry_type: "admin_adjustment",
+        amount_micro_usd: -prevBalance,
+        balance_after_micro_usd: 0,
+        route: null,
+        hold_id: null,
+        external_ref: cleanRef,
+        request_meta: { reason, prev_balance_micro_usd: prevBalance, ...metadata },
+        created_at: new Date().toISOString(),
+      };
+      ledger.push(entry);
+      const userLedger = ledger.filter((l) => l.user_id === uid);
+      return {
+        applied: true,
+        user_id: uid,
+        email: u.email,
+        previous_balance_micro_usd: prevBalance,
+        balance_micro_usd: 0,
+        reserved_micro_usd: 0,
+        adjustment_entry: entry,
+        ledger_count: userLedger.length,
+        ledger_rows: userLedger,
+      };
     },
 
     async getAccountSummary(userId) {
