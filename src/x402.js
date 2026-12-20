@@ -910,10 +910,27 @@ function decodePaymentHeader(rawHeader) {
  * Build standard x402 v2 PaymentRequired response body and PAYMENT-REQUIRED base64 header
  * Includes full Coinbase CDP Bazaar & x402scan discovery metadata (serviceName, iconUrl, tags, extensions.bazaar)
  */
-export function build402Challenge(routePath, resourceUrl, customRouteSpec = null) {
+export function build402Challenge(routePath, resourceUrl, customRouteSpec = null, reqMethod = "POST") {
   const route = customRouteSpec || PRICING[routePath] || PRICING["/v1/social-search"];
   const rawTags = route.tags || ["agents", "x402", "mcp", "base", "usdc"];
   const tagsWithAttested = rawTags.includes("attested") ? rawTags : [...rawTags, "attested"];
+  const httpMethod = String(reqMethod || "POST").toUpperCase() === "GET" ? "GET" : "POST";
+
+  const bazaarInput =
+    httpMethod === "GET"
+      ? {
+          type: "http",
+          method: "GET",
+          discoverable: true,
+          queryParams: route.exampleInput || {},
+        }
+      : {
+          type: "http",
+          method: "POST",
+          bodyType: "json",
+          discoverable: true,
+          body: route.exampleInput || {},
+        };
 
   const body = {
     x402Version: 2,
@@ -938,6 +955,10 @@ export function build402Challenge(routePath, resourceUrl, customRouteSpec = null
         resource: resourceUrl,
         description: route.description,
         mimeType: route.mimeType,
+        outputSchema: {
+          input: bazaarInput,
+          output: route.exampleOutput || { ok: true },
+        },
         extra: {
           name: "USD Coin",
           version: "2",
@@ -947,13 +968,7 @@ export function build402Challenge(routePath, resourceUrl, customRouteSpec = null
     extensions: {
       bazaar: {
         info: {
-          input: {
-            type: "http",
-            method: "POST",
-            bodyType: "json",
-            discoverable: true,
-            body: route.exampleInput || {},
-          },
+          input: bazaarInput,
           output: {
             type: "json",
             example: route.exampleOutput || { ok: true },
@@ -971,6 +986,7 @@ export function build402Challenge(routePath, resourceUrl, customRouteSpec = null
                 bodyType: { type: "string", const: "json" },
                 discoverable: { type: "boolean", const: true },
                 body: route.inputSchema || { type: "object" },
+                queryParams: route.inputSchema || { type: "object" },
               },
               required: ["type", "method"],
             },
@@ -1057,7 +1073,8 @@ export async function verifyAndSettlePayment(
   const { body: challenge, headerBase64 } = build402Challenge(
     routePath,
     resourceUrl,
-    customRouteSpec
+    customRouteSpec,
+    req?.method || "POST"
   );
 
   if (!paymentHeader) {
@@ -1091,21 +1108,64 @@ export async function verifyAndSettlePayment(
       rawPayload.authorization = authObj;
     }
 
-    const isOwnerSiftah =
-      req.headers["x-siftah-mode"] === "1" &&
-      String(rawPayload?.authorization?.from || "").toLowerCase() ===
-        CONFIG.payToWallet.toLowerCase();
-    const signedValStr = String(rawPayload?.authorization?.value || "");
+    // Pre-validate EIP-3009 recipient, expiration, and minimum payment amount before hitting facilitators
+    const authObj = rawPayload.authorization && typeof rawPayload.authorization === "object"
+      ? rawPayload.authorization
+      : null;
+    if (authObj?.to && String(authObj.to).toLowerCase() !== CONFIG.payToWallet.toLowerCase()) {
+      return {
+        authorized: false,
+        statusCode: 402,
+        errorCode: "wrong_recipient",
+        challenge: {
+          ...challenge,
+          error_code: "wrong_recipient",
+          error: `Wrong payment recipient '${authObj.to}'. Expected ${CONFIG.payToWallet} on Base (${CONFIG.network}).`,
+        },
+        challengeHeader: headerBase64,
+      };
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validBeforeNum = authObj?.validBefore !== undefined ? Number(authObj.validBefore) : null;
+    if (validBeforeNum !== null && Number.isFinite(validBeforeNum) && validBeforeNum > 0 && validBeforeNum <= nowSec) {
+      return {
+        authorized: false,
+        statusCode: 402,
+        errorCode: "authorization_expired",
+        challenge: {
+          ...challenge,
+          error_code: "authorization_expired",
+          error: `EIP-3009 authorization expired (validBefore=${validBeforeNum} <= now=${nowSec}). Sign a fresh authorization with a future validBefore.`,
+        },
+        challengeHeader: headerBase64,
+      };
+    }
+
+    const signedValStr = String(authObj?.value || "");
     const signedValNum = /^\d+$/.test(signedValStr) ? Number(signedValStr) : 0;
-    const effectiveAmount = isOwnerSiftah
-      ? "1000"
-      : customRouteSpec
+    const minRequiredNum =
+      routePath === "/v1/buy-pass" ? 1_000_000 : Number(customRouteSpec?.amount || route.amount);
+
+    if (authObj?.value !== undefined && signedValNum < minRequiredNum) {
+      return {
+        authorized: false,
+        statusCode: 402,
+        errorCode: "insufficient_amount",
+        challenge: {
+          ...challenge,
+          error_code: "insufficient_amount",
+          error: `Insufficient USDC payment amount: signed ${signedValNum} atomic units, required at least ${minRequiredNum} atomic units ($${(minRequiredNum / 1e6).toFixed(minRequiredNum < 10000 ? 3 : 2)} USDC) for ${routePath}.`,
+        },
+        challengeHeader: headerBase64,
+      };
+    }
+
+    const effectiveAmount = customRouteSpec
       ? String(customRouteSpec.amount)
       : routePath === "/v1/buy-pass" && signedValNum >= 1_000_000
       ? signedValStr
-      : routePath !== "/v1/buy-pass" && signedValNum >= 1000
-      ? signedValStr
-      : route.amount;
+      : String(route.amount);
 
     const cleanV2Requirements = {
       scheme: "exact",
@@ -1204,18 +1264,20 @@ export async function verifyAndSettlePayment(
             verifyData?.invalidReason ||
             "Invalid or expired PAYMENT-SIGNATURE.";
           if (verifyData?.invalidReason === "invalid_exact_evm_signature") {
-            return {
-              authorized: false,
-              statusCode: 402,
-              challenge: {
-                ...challenge,
-                error: lastError,
-              },
-              challengeHeader: headerBase64,
-            };
-          }
-          continue;
-        }
+        return {
+          authorized: false,
+          statusCode: 402,
+          errorCode: "facilitator_verify_failed",
+          challenge: {
+            ...challenge,
+            error_code: "facilitator_verify_failed",
+            error: lastError,
+          },
+          challengeHeader: headerBase64,
+        };
+      }
+      continue;
+    }
 
         // Settle transaction on Base Mainnet so USDC lands in payToWallet
         const settleRes = await fetch(`${facilitatorUrl}/settle`, {
@@ -1260,8 +1322,10 @@ export async function verifyAndSettlePayment(
     return {
       authorized: false,
       statusCode: 402,
+      errorCode: "facilitator_rejected",
       challenge: {
         ...challenge,
+        error_code: "facilitator_rejected",
         error: lastError,
       },
       challengeHeader: headerBase64,
@@ -1270,8 +1334,10 @@ export async function verifyAndSettlePayment(
     return {
       authorized: false,
       statusCode: 402,
+      errorCode: "malformed_payload",
       challenge: {
         ...challenge,
+        error_code: "malformed_payload",
         error: `Malformed PAYMENT-SIGNATURE payload: ${err.message}`,
       },
       challengeHeader: headerBase64,

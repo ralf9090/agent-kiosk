@@ -336,12 +336,62 @@ export const TELEMETRY = {
   mcp_teaser_previews: 0,
   x402_challenges_issued: 0,
   paid_calls_succeeded: 0,
-  external_paid_calls: 1, // Verified external EIP-3009 sale at Base Block 52737689 (TX: 0x703e3a59... from 0xc6699d2a...)
+  owner_self_paid_calls: 0,
+  internal_test_calls: 0,
+  prepaid_pass_calls: 0,
+  external_paid_calls: 1, // Baseline verified external on-chain EIP-3009 sale at Base Block 52737689 ($0.001 USDC from 0xa1d1c0cf...)
+  external_revenue_usdc: 0.001,
+  external_payers: {
+    "0xa1d1c0cf717402ff3651aa4873ccf96410b01978": {
+      calls: 1,
+      total_usdc: 0.001,
+      first_seen_utc: "2026-10-17T19:18:00.000Z",
+      last_seen_utc: "2026-10-17T19:18:00.000Z",
+    },
+  },
   claimed_tx_hashes: [],
   partner_tools: structuredClone(FEATURED_PARTNER_TOOLS),
   by_route: {},
   recent_events: [],
 };
+
+function classifyAuthorizedCall(auth) {
+  if (!auth || auth.mode === "api-key") return "internal_test_call";
+  const payerLower = String(auth.payer || "").toLowerCase();
+  const isOwner = payerLower && payerLower === CONFIG.payToWallet.toLowerCase();
+  if (auth.mode === "prepaid-pass") {
+    return !payerLower || !payerLower.startsWith("0x") || isOwner
+      ? "internal_test_call"
+      : "prepaid_pass_call";
+  }
+  if (isOwner) return "paid_call";
+  return "external_paid_call";
+}
+
+function recordExternalPayerMetric(payer, amountUsd) {
+  const usd = Number(amountUsd || 0);
+  if (Number.isFinite(usd) && usd > 0) {
+    TELEMETRY.external_revenue_usdc = Number(
+      ((TELEMETRY.external_revenue_usdc || 0) + usd).toFixed(6)
+    );
+  }
+  const key = String(payer || "").trim().toLowerCase();
+  if (!key || !key.startsWith("0x")) return;
+  const nowIso = new Date().toISOString();
+  const prev = TELEMETRY.external_payers[key];
+  if (prev) {
+    prev.calls = (prev.calls || 0) + 1;
+    prev.total_usdc = Number(((prev.total_usdc || 0) + (Number.isFinite(usd) ? usd : 0)).toFixed(6));
+    prev.last_seen_utc = nowIso;
+  } else {
+    TELEMETRY.external_payers[key] = {
+      calls: 1,
+      total_usdc: Number((Number.isFinite(usd) ? usd : 0).toFixed(6)),
+      first_seen_utc: nowIso,
+      last_seen_utc: nowIso,
+    };
+  }
+}
 
 function validateSafeExternalHttpsUrl(rawUrl) {
   let u;
@@ -371,7 +421,7 @@ function validateSafeExternalHttpsUrl(rawUrl) {
 const DAILY_MCP_TRIALS = new Map();
 const MCP_DAILY_FREE_LIMIT = 2;
 const SCANNER_UA_REGEX =
-  /NullClear|atpp-scan|AgentTrust|mortal01|PayAI-Bazaar|easy402|WellknownBot|LogicNodes|RailsBot|alalanet-prober/i;
+  /NullClear|atpp-scan|AgentTrust|mortal01|PayAI-Bazaar|easy402|WellknownBot|LogicNodes|RailsBot|alalanet-prober|GENESIS-|VentruHealth|SentinelOracle|lumiere-paycheck|mcpbeat|MCPRadarBot|Glama\/|x402-observer|x402watch|GolemreachTrustBot|mcp-health-probe|AgentRankProbe/i;
 
 function consumeDailyMcpTrial(req) {
   const day = new Date().toISOString().slice(0, 10);
@@ -444,11 +494,53 @@ export async function ensureTelemetryLoaded(force = false) {
       TELEMETRY.paid_calls_succeeded,
       Number(cloud.paid_calls_succeeded || 0)
     );
+    TELEMETRY.owner_self_paid_calls = Math.max(
+      TELEMETRY.owner_self_paid_calls || 0,
+      Number(cloud.owner_self_paid_calls || 0)
+    );
+    TELEMETRY.internal_test_calls = Math.max(
+      TELEMETRY.internal_test_calls || 0,
+      Number(cloud.internal_test_calls || 0)
+    );
+    TELEMETRY.prepaid_pass_calls = Math.max(
+      TELEMETRY.prepaid_pass_calls || 0,
+      Number(cloud.prepaid_pass_calls || 0)
+    );
     TELEMETRY.external_paid_calls = Math.max(
       1,
       TELEMETRY.external_paid_calls,
       Number(cloud.external_paid_calls || 0)
     );
+    TELEMETRY.external_revenue_usdc = Math.max(
+      TELEMETRY.external_revenue_usdc || 0,
+      Number(cloud.external_revenue_usdc || 0)
+    );
+    if (cloud.external_payers && typeof cloud.external_payers === "object") {
+      for (const [wallet, pStat] of Object.entries(cloud.external_payers)) {
+        const k = String(wallet).toLowerCase();
+        const cur = TELEMETRY.external_payers[k];
+        if (!cur) {
+          TELEMETRY.external_payers[k] = { ...pStat };
+        } else {
+          TELEMETRY.external_payers[k] = {
+            calls: Math.max(cur.calls || 0, Number(pStat.calls || 0)),
+            total_usdc: Math.max(cur.total_usdc || 0, Number(pStat.total_usdc || 0)),
+            first_seen_utc:
+              cur.first_seen_utc && pStat.first_seen_utc
+                ? cur.first_seen_utc < pStat.first_seen_utc
+                  ? cur.first_seen_utc
+                  : pStat.first_seen_utc
+                : cur.first_seen_utc || pStat.first_seen_utc,
+            last_seen_utc:
+              cur.last_seen_utc && pStat.last_seen_utc
+                ? cur.last_seen_utc > pStat.last_seen_utc
+                  ? cur.last_seen_utc
+                  : pStat.last_seen_utc
+                : cur.last_seen_utc || pStat.last_seen_utc,
+          };
+        }
+      }
+    }
     if (Array.isArray(cloud.claimed_tx_hashes)) {
       const mergedClaims = new Set([
         ...(TELEMETRY.claimed_tx_hashes || []).map((h) => String(h).toLowerCase()),
@@ -517,7 +609,12 @@ async function flushTelemetryToCloud(isImportant = false) {
       mcp_teaser_previews: TELEMETRY.mcp_teaser_previews,
       x402_challenges_issued: TELEMETRY.x402_challenges_issued,
       paid_calls_succeeded: TELEMETRY.paid_calls_succeeded,
+      owner_self_paid_calls: TELEMETRY.owner_self_paid_calls || 0,
+      internal_test_calls: TELEMETRY.internal_test_calls || 0,
+      prepaid_pass_calls: TELEMETRY.prepaid_pass_calls || 0,
       external_paid_calls: TELEMETRY.external_paid_calls,
+      external_revenue_usdc: TELEMETRY.external_revenue_usdc || 0,
+      external_payers: TELEMETRY.external_payers || {},
       claimed_tx_hashes: (TELEMETRY.claimed_tx_hashes || []).slice(-500),
       partner_tools: TELEMETRY.partner_tools || {},
       by_route: TELEMETRY.by_route,
@@ -562,6 +659,9 @@ async function recordTelemetry(type, route, req, detail = "") {
   }
   if (type === "mcp_free_trial") TELEMETRY.mcp_free_trials += 1;
   if (type === "mcp_teaser") TELEMETRY.mcp_teaser_previews += 1;
+  if (type === "internal_test_call") TELEMETRY.internal_test_calls = (TELEMETRY.internal_test_calls || 0) + 1;
+  if (type === "prepaid_pass_call") TELEMETRY.prepaid_pass_calls = (TELEMETRY.prepaid_pass_calls || 0) + 1;
+  if (type === "paid_call") TELEMETRY.owner_self_paid_calls = (TELEMETRY.owner_self_paid_calls || 0) + 1;
   if (isPaid) TELEMETRY.paid_calls_succeeded += 1;
   if (type === "external_paid_call") TELEMETRY.external_paid_calls += 1;
 
@@ -1267,7 +1367,7 @@ const TOOL_TO_ROUTE = {
   buy_prepaid_pass: "/v1/buy-pass",
 };
 
-function buildMcpToolX402Meta(amountAtomic) {
+function buildMcpToolX402Meta(amountAtomic, routePath = "", priceUsd = null, paymentRequired = true) {
   const entry = {
     scheme: "exact",
     network: CONFIG.network,
@@ -1280,28 +1380,62 @@ function buildMcpToolX402Meta(amountAtomic) {
   };
   return {
     x402: {
-      paymentRequired: true,
+      paymentRequired,
+      priceUsd: priceUsd || (Number(amountAtomic) / 1e6).toString(),
+      endpoint: routePath ? `https://agent-kiosk.vercel.app${routePath}` : undefined,
+      freeTrialCallsPerDay: paymentRequired ? MCP_DAILY_FREE_LIMIT : undefined,
+      prepaidPassUrl: "https://agent-kiosk.vercel.app/buy",
       ...entry,
       accepts: [entry],
     },
   };
 }
 
+function appendPriceTag(desc, priceUsd, isFreeInMcp = false) {
+  const base = String(desc || "").trim();
+  if (/\$\d/.test(base)) return base;
+  if (isFreeInMcp) {
+    return `${base} [FREE in MCP (0.25% swap fee) · $${priceUsd} USDC via x402 REST on Base]`;
+  }
+  return `${base} [$${priceUsd} USDC via x402 on Base — 2 free MCP calls/day or $1/$5 pass at /buy]`;
+}
+
+function withAuthInputProps(schema) {
+  const base = schema && typeof schema === "object" ? schema : { type: "object", properties: {} };
+  const props = { ...(base.properties || {}) };
+  if (!props.payment_signature) {
+    props.payment_signature = {
+      type: "string",
+      description: "Optional Base64 x402 PAYMENT-SIGNATURE header for pay-per-call USDC unlock on Base",
+    };
+  }
+  if (!props.x_api_key) {
+    props.x_api_key = {
+      type: "string",
+      description: "Optional prepaid API key (ak_live_...) from https://agent-kiosk.vercel.app/buy",
+    };
+  }
+  return { ...base, properties: props };
+}
+
 export const ALL_MCP_TOOLS = [
   ...MCP_TOOLS.map((t) => {
     const r = TOOL_TO_ROUTE[t.name];
     const p = PRICING[r];
-    if (!p || t.name === "defi_swap_quote") return t;
+    if (!p) return t;
+    const isFreeInMcp = t.name === "defi_swap_quote";
     return {
       ...t,
-      _meta: buildMcpToolX402Meta(p.amount),
+      description: appendPriceTag(t.description, p.priceUsd, isFreeInMcp),
+      inputSchema: withAuthInputProps(t.inputSchema),
+      _meta: buildMcpToolX402Meta(p.amount, r, p.priceUsd, !isFreeInMcp),
     };
   }),
   ...Object.values(FEATURED_PARTNER_TOOLS).map((p) => ({
     name: p.mcp_tool,
-    description: `[Partner · ${p.provider}] ${p.description}`,
-    inputSchema: p.input_schema,
-    _meta: buildMcpToolX402Meta(p.amount_atomic),
+    description: appendPriceTag(`[Partner · ${p.provider}] ${p.description}`, p.price_usdc, false),
+    inputSchema: withAuthInputProps(p.input_schema),
+    _meta: buildMcpToolX402Meta(p.amount_atomic, `/p/${p.slug}`, p.price_usdc, true),
   })),
 ];
 
@@ -1668,6 +1802,31 @@ export function createAppServer() {
       }
 
       const baseChain = walletData?.chains?.find((c) => c.chain === "base") || null;
+      const recentEvents = TELEMETRY.recent_events || [];
+      const botProbesInWindow = recentEvents.filter((ev) =>
+        SCANNER_UA_REGEX.test(String(ev.user_agent || ""))
+      ).length;
+      const organicInWindow = recentEvents.length - botProbesInWindow;
+      const payerEntries = Object.entries(TELEMETRY.external_payers || {});
+      const uniqueExternalPayers = payerEntries.length;
+      const repeatPayers = payerEntries.filter(([, s]) => (s?.calls || 0) >= 2).length;
+      const repeatPayerRatePct =
+        uniqueExternalPayers > 0
+          ? Number(((repeatPayers / uniqueExternalPayers) * 100).toFixed(2))
+          : 0;
+      const routePaidSum = Object.values(TELEMETRY.by_route || {}).reduce(
+        (acc, s) => acc + Number(s?.paid || 0),
+        0
+      );
+      const routeChallengeSum = Object.values(TELEMETRY.by_route || {}).reduce(
+        (acc, s) => acc + Number(s?.challenges || 0),
+        0
+      );
+      const ownerOrInternalPaid = Math.max(
+        0,
+        (TELEMETRY.paid_calls_succeeded || 0) - (TELEMETRY.external_paid_calls || 0)
+      );
+
       const statsPayload = {
         service: "Agent Kiosk",
         version: "2.6.0",
@@ -1677,6 +1836,25 @@ export function createAppServer() {
           base_eth_balance: baseChain?.native_balance ?? 0,
           total_multichain_usdc: walletData?.totals?.total_usdc ?? 0,
           total_multichain_eth: walletData?.totals?.total_eth ?? 0,
+        },
+        traffic_analysis: {
+          recent_window_total: recentEvents.length,
+          recent_window_bot_probes: botProbesInWindow,
+          recent_window_organic_or_agent: organicInWindow,
+          owner_or_internal_paid_calls: ownerOrInternalPaid,
+          internal_test_calls: TELEMETRY.internal_test_calls || 0,
+          prepaid_pass_calls: TELEMETRY.prepaid_pass_calls || 0,
+          external_paid_calls: TELEMETRY.external_paid_calls || 0,
+          external_revenue_usdc: Number((TELEMETRY.external_revenue_usdc || 0).toFixed(6)),
+          unique_external_payers: uniqueExternalPayers,
+          repeat_payer_count: repeatPayers,
+          repeat_payer_rate_pct: repeatPayerRatePct,
+          counter_consistency: {
+            top_level_challenges: TELEMETRY.x402_challenges_issued || 0,
+            by_route_challenges_sum: routeChallengeSum,
+            top_level_paid: TELEMETRY.paid_calls_succeeded || 0,
+            by_route_paid_sum: routePaidSum,
+          },
         },
         funnel_telemetry: TELEMETRY,
       };
@@ -1721,17 +1899,17 @@ export function createAppServer() {
   </style>
 </head>
 <body>
-  <p><a href="/">← Ana Sayfaya Dön (24 Araç)</a> | <a href="/buy">💳 Anında API Key Al ($1 / $5)</a> | <a href="/siftah">⚡ Tek Tıkla Siftah Yap (/siftah)</a> | <a href="/v1/stats">JSON Verisi (/v1/stats)</a> | <span style="color:#34d399;font-weight:600;">☁️ Kalıcı Bulut Kaydı: ${TELEMETRY.persistent_cloud_sync ? "Aktif (Asla Sıfırlanmaz)" : "Yerel"}</span></p>
-  <h1>📊 Agent Kiosk — Canlı Cüzdan & Kalıcı Bot Trafik Paneli (v2.6.0)</h1>
+  <p><a href="/">← Ana Sayfaya Dön (26 Araç)</a> | <a href="/buy">💳 Anında API Key Al ($1 / $5)</a> | <a href="/v1/stats">JSON Verisi (/v1/stats)</a> | <span style="color:#34d399;font-weight:600;">☁️ Kalıcı Bulut Kaydı: ${TELEMETRY.persistent_cloud_sync ? "Aktif (Asla Sıfırlanmaz)" : "Yerel"}</span></p>
+  <h1>📊 Agent Kiosk — Canlı Cüzdan & Trafik Analiz Paneli (v2.6.0)</h1>
   <p>Cüzdan: <code>${CONFIG.payToWallet}</code> (<a href="https://basescan.org/address/${CONFIG.payToWallet}#tokentxns" target="_blank">BaseScan USDC İşlemleri ↗</a>)</p>
   <div class="cards">
     <div class="card"><div class="lbl">Base USDC Bakiyesi</div><div class="val">$${statsPayload.onchain_wallet.base_usdc_balance} USDC</div></div>
-    <div class="card"><div class="lbl">Toplam 4-Zincir USDC</div><div class="val">$${statsPayload.onchain_wallet.total_multichain_usdc} USDC</div></div>
-    <div class="card"><div class="lbl">Toplam Bot İsteği</div><div class="val">${TELEMETRY.total_requests}</div></div>
+    <div class="card"><div class="lbl">Son 100 İstek: Bot / Organik</div><div class="val">${botProbesInWindow} / ${organicInWindow}</div></div>
     <div class="card"><div class="lbl">MCP Keşif / Ücretsiz Deneme / Duvar</div><div class="val">${TELEMETRY.mcp_discoveries} / ${TELEMETRY.mcp_free_trials || 0} / ${TELEMETRY.mcp_teaser_previews}</div></div>
     <div class="card"><div class="lbl">402 Ödeme İstemi</div><div class="val">${TELEMETRY.x402_challenges_issued}</div></div>
-    <div class="card"><div class="lbl">Vitrin / Toplam İşlem</div><div class="val">${TELEMETRY.paid_calls_succeeded}</div></div>
-    <div class="card" style="border-color:#10b981;"><div class="lbl" style="color:#6ee7b7;">🎯 Dış Müşteri Satışı</div><div class="val" style="color:#34d399;">${TELEMETRY.external_paid_calls || 0}</div></div>
+    <div class="card"><div class="lbl">Kendi Test / Self-Tx</div><div class="val">${ownerOrInternalPaid}</div></div>
+    <div class="card" style="border-color:#10b981;"><div class="lbl" style="color:#6ee7b7;">🎯 Gerçek Dış Satış / Gelir</div><div class="val" style="color:#34d399;">${TELEMETRY.external_paid_calls || 0} ($${statsPayload.traffic_analysis.external_revenue_usdc})</div></div>
+    <div class="card" style="border-color:#10b981;"><div class="lbl" style="color:#6ee7b7;">Benzersiz Müşteri / Tekrar</div><div class="val" style="color:#34d399;">${uniqueExternalPayers} (${repeatPayerRatePct}%)</div></div>
   </div>
   <h2>Uç Nokta Bazlı Bot Hunisi (24 Araç)</h2>
   <table>
@@ -1748,11 +1926,9 @@ export function createAppServer() {
     }
 
     if (req.method === "POST" && pathname === "/siftah-log") {
-      const body = await parseJsonBody(req);
-      recordEvent("siftah_ui", "/siftah", String(body.msg || "").slice(0, 140), req);
-      await flushCloudTelemetry();
-      res.writeHead(200, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ ok: true }));
+      const body = await readJsonBody(req);
+      await recordTelemetry("siftah_ui", "/siftah", req, String(body.msg || "").slice(0, 140));
+      return sendJson(res, 200, { ok: true });
     }
 
     // 0c. 1-Click Browser Wallet x402 Siftah & Bazaar Activation Page: GET /siftah
@@ -2084,14 +2260,18 @@ export function createAppServer() {
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
       const paidPerCallEntries = Object.entries(PRICING).filter(([r]) => r !== "/v1/buy-pass");
       const buyPassInfo = PRICING["/v1/buy-pass"];
+      const partnerEntries = Object.values(FEATURED_PARTNER_TOOLS);
       const lines = [
-        "# Agent Kiosk — 24-in-1 Autonomous B2A Intelligence, Action Calldata, Compliance & LLM Supermarket (x402 v2 & MCP)",
+        "# Agent Kiosk — 26-in-1 Autonomous B2A Intelligence, Action Calldata, Compliance & LLM Supermarket (x402 v2 & MCP)",
         "",
-        `> No sign-up, no monthly subscription. Agent Kiosk exposes 24 x402-protected endpoints on Base Mainnet (${CONFIG.network}, USDC ${CONFIG.usdcAsset}, recipient ${CONFIG.payToWallet}): 23 paid per-call tools ($0.001–$0.10 USDC) + 1 prepaid 30-day VIP API Pass ($5.00 USDC at POST /v1/buy-pass), plus free endpoints (POST /v1/free-swap, GET /v1/models, GET /v1/stats, POST /mcp, and discovery manifests).`,
+        `> No sign-up, no monthly subscription. Agent Kiosk exposes 26 x402-protected endpoints on Base Mainnet (${CONFIG.network}, USDC ${CONFIG.usdcAsset}, recipient ${CONFIG.payToWallet}): 23 core paid per-call tools ($0.001–$0.10 USDC) + 2 partner tools ($0.005–$0.008 USDC) + 1 prepaid 30-day VIP API Pass ($5.00 USDC at POST /v1/buy-pass), plus free endpoints (POST /v1/free-swap, GET /v1/models, GET /v1/stats, POST /mcp, and discovery manifests).`,
         "",
-        "## 1. Paid Per-Call Endpoints (23 Routes — Base USDC `eip155:8453`, `POST` primary / `GET` accepted)",
+        "## 1. Paid Per-Call Endpoints (23 Core + 2 Partner Routes — Base USDC `eip155:8453`, `POST` primary / `GET` accepted)",
         ...paidPerCallEntries.map(
           ([route, info]) => `- POST ${baseUrl}${route} ($${info.priceUsd} USDC / ${info.amount} atomic): ${info.description}`
+        ),
+        ...partnerEntries.map(
+          (p) => `- POST ${baseUrl}/p/${p.slug} ($${p.price_usdc} USDC / ${p.amount_atomic} atomic): [Partner · ${p.provider}] ${p.description}`
         ),
         "",
         "## 2. Prepaid 30-Day API Pass (1 Route — Base USDC `eip155:8453`)",
@@ -2100,10 +2280,10 @@ export function createAppServer() {
         "## 3. Free / Unpaid Routes (`$0.00 USDC` — HTTP 200 without x402 payment)",
         `- POST ${baseUrl}/v1/free-swap (and GET): Free executable DeFi DEX swap & cross-chain bridge calldata builder (monetized via 0.25% on-chain partner fee to ${CONFIG.payToWallet}).`,
         `- GET ${baseUrl}/v1/models : Free OpenAI-compatible LLM model catalog discovery.`,
-        `- POST ${baseUrl}/mcp (and GET): Model Context Protocol (JSON-RPC 2.0) server endpoint (${MCP_TOOLS.length} tools; unauthenticated tools/call returns a 1-item teaser preview + x402_unlock_full_data challenge, while x402_ping and defi_swap_quote return full preview data; passing payment_signature or x_api_key in arguments unlocks full data).`,
+        `- POST ${baseUrl}/mcp (and GET): Model Context Protocol (JSON-RPC 2.0) server endpoint (${ALL_MCP_TOOLS.length} tools; 2 free full calls/day for real MCP clients, then x402 payment challenge + /buy instant pass checkout; passing payment_signature or x_api_key unlocks full data).`,
         `- GET ${baseUrl}/v1/stats (and GET ${baseUrl}/stats): Free live JSON/HTML server funnel telemetry & Base USDC wallet dashboard.`,
         `- GET ${baseUrl}/.well-known/x402.json : Machine-readable x402 v2 catalogue & facilitator manifest.`,
-        `- GET ${baseUrl}/openapi.json : OpenAPI 3.1 specification (24 x402 paths).`,
+        `- GET ${baseUrl}/openapi.json : OpenAPI 3.1 specification (26 x402 paths).`,
         `- GET ${baseUrl}/llms-full.txt : Complete LLM tool schemas & production x402 buyer integration guide.`,
         "",
         "## 4. Production Facilitator & Buyer Integration Guide",
@@ -2124,27 +2304,33 @@ export function createAppServer() {
     // 1b. Extended LLM Reference: /llms-full.txt
     if (req.method === "GET" && pathname === "/llms-full.txt") {
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-      const blocks = MCP_TOOLS.map((t) => {
-        const route = TOOL_TO_ROUTE[t.name];
-        const p = PRICING[route];
-        const category =
-          route === "/v1/buy-pass" ? "Prepaid 30-Day Pass ($5.00 USDC)" : "Paid Per-Call Tool";
-        return `### Tool: ${t.name} (${category})\n- **x402 Endpoint:** POST ${baseUrl}${route}\n- **Price:** $${p.priceUsd} USDC (${p.amount} atomic units) on Base (${CONFIG.network})\n- **PayTo Wallet:** ${CONFIG.payToWallet}\n- **Description:** ${t.description}\n- **Input Schema:** \`${JSON.stringify(t.inputSchema)}\``;
-      });
+      const blocks = [
+        ...MCP_TOOLS.map((t) => {
+          const route = TOOL_TO_ROUTE[t.name];
+          const p = PRICING[route];
+          const category =
+            route === "/v1/buy-pass" ? "Prepaid 30-Day Pass ($5.00 USDC)" : "Paid Per-Call Tool";
+          return `### Tool: ${t.name} (${category})\n- **x402 Endpoint:** POST ${baseUrl}${route}\n- **Price:** $${p.priceUsd} USDC (${p.amount} atomic units) on Base (${CONFIG.network})\n- **PayTo Wallet:** ${CONFIG.payToWallet}\n- **Description:** ${t.description}\n- **Input Schema:** \`${JSON.stringify(t.inputSchema)}\``;
+        }),
+        ...Object.values(FEATURED_PARTNER_TOOLS).map(
+          (p) =>
+            `### Tool: ${p.mcp_tool} (Partner Tool · ${p.provider})\n- **x402 Endpoint:** POST ${baseUrl}/p/${p.slug}\n- **Price:** $${p.price_usdc} USDC (${p.amount_atomic} atomic units) on Base (${CONFIG.network})\n- **PayTo Wallet:** ${CONFIG.payToWallet}\n- **Description:** ${p.description}\n- **Input Schema:** \`${JSON.stringify(p.input_schema)}\``
+        ),
+      ];
       return res.end(
         [
-          "# Agent Kiosk — Complete LLM & Autonomous Agent Integration Reference (24-in-1)",
+          "# Agent Kiosk — Complete LLM & Autonomous Agent Integration Reference (26-in-1)",
           "",
           `Base URL: ${baseUrl}`,
           `MCP Streamable-HTTP Endpoint: ${baseUrl}/mcp`,
-          `Smithery MCP URL: https://agent-kiosk--batuhansenavci.run.tools`,
+          `Glama MCP Listing: https://glama.ai/mcp/servers/ralf9090/agent-kiosk`,
           `Official MCP Registry ID: io.github.ralf9090/agent-kiosk`,
           `x402scan Server ID: a1af2789-615a-4324-b3f1-83b97834ece8`,
-          `Scope Summary: 24 x402 endpoints on Base Mainnet (23 paid per-call endpoints + 1 $5.00 30-day prepaid pass) + free routes (/v1/free-swap, /v1/models, /v1/stats, /mcp).`,
+          `Scope Summary: 26 x402 endpoints on Base Mainnet (23 core paid per-call + 2 partner tools + 1 $5.00 30-day prepaid pass) + free routes (/v1/free-swap, /v1/models, /v1/stats, /mcp).`,
           `Primary Facilitator: https://facilitator.payai.network (/supported, /verify, /settle)`,
           `Fallback Facilitators: https://facilitator.dexter.cash (v2/v1), https://facilitator.mogami.tech (v1)`,
           "",
-          `## Available x402 & MCP Tools (${MCP_TOOLS.length})`,
+          `## Available x402 & MCP Tools (${ALL_MCP_TOOLS.length})`,
           "",
           ...blocks,
         ].join("\n\n")
@@ -2204,18 +2390,28 @@ export function createAppServer() {
           x402: `${baseUrl}/.well-known/x402.json`,
           stats: `${baseUrl}/stats`,
         },
-        skills: MCP_TOOLS.map((t) => {
-          const r = TOOL_TO_ROUTE[t.name];
-          const p = PRICING[r];
-          return {
-            id: t.name,
-            name: t.annotations?.title || t.name,
-            description: `${t.description} (x402: POST ${baseUrl}${r} — $${p?.priceUsd || "0.02"} USDC on Base)`,
-            tags: p?.tags || ["x402", "mcp", "base", "usdc", "attested"],
+        skills: [
+          ...MCP_TOOLS.map((t) => {
+            const r = TOOL_TO_ROUTE[t.name];
+            const p = PRICING[r];
+            return {
+              id: t.name,
+              name: t.annotations?.title || t.name,
+              description: `${t.description} (x402: POST ${baseUrl}${r} — $${p?.priceUsd || "0.02"} USDC on Base)`,
+              tags: p?.tags || ["x402", "mcp", "base", "usdc", "attested"],
+              inputModes: ["application/json"],
+              outputModes: ["application/json", "text/markdown"],
+            };
+          }),
+          ...Object.values(FEATURED_PARTNER_TOOLS).map((p) => ({
+            id: p.mcp_tool,
+            name: p.name,
+            description: `[Partner · ${p.provider}] ${p.description} (x402: POST ${baseUrl}/p/${p.slug} — $${p.price_usdc} USDC on Base)`,
+            tags: ["partner", "x402", "mcp", "base", "usdc", "attested"],
             inputModes: ["application/json"],
-            outputModes: ["application/json", "text/markdown"],
-          };
-        }),
+            outputModes: ["application/json"],
+          })),
+        ],
       });
     }
 
@@ -2223,13 +2419,13 @@ export function createAppServer() {
       return sendJson(res, 200, {
         mcpVersion: "2024-11-05",
         name: "io.github.ralf9090/agent-kiosk",
-        title: "Agent Kiosk — 24-in-1 B2A Intelligence, Action & Compliance x402 API",
+        title: "Agent Kiosk — 26-in-1 B2A Intelligence, Action & Compliance x402 API",
         version: "2.6.0",
         description:
-          "24-in-1 autonomous intelligence & action MCP server & x402 API (23 paid per-call tools + 1 30-day Prepaid API Pass): Executable DeFi Swap/Bridge Calldata, AML/OFAC Wallet Compliance, OpenAI-compatible LLM Chat Completions, Token Due Diligence, B2B Company Dossier, Whale Alpha Radar, smart contract security audit, prediction markets, DeFi yields, B2B leads, and research.",
+          "26-in-1 autonomous intelligence & action MCP server & x402 API (23 core paid per-call tools + 2 partner tools + 1 30-day Prepaid API Pass): Executable DeFi Swap/Bridge Calldata, AML/OFAC Wallet Compliance, OpenAI-compatible LLM Chat Completions, Token Due Diligence, B2B Company Dossier, Whale Alpha Radar, smart contract security audit, prediction markets, DeFi yields, B2B leads, and research.",
         endpoints: {
           streamableHttp: `${baseUrl}/mcp`,
-          smithery: "https://agent-kiosk--batuhansenavci.run.tools",
+          glama: "https://glama.ai/mcp/servers/ralf9090/agent-kiosk",
         },
         tools: ALL_MCP_TOOLS,
         prompts: MCP_PROMPTS,
@@ -2483,9 +2679,8 @@ export function createAppServer() {
     <a href="/buy" style="background:#065f46;color:#ecfdf5;border-color:#10b981;">⚡ Instant API Pass ($1 Starter / $5 Pro)</a>
     <a href="/sell" style="background:#3b0764;color:#f3e8ff;border-color:#a855f7;">🏪 Sell Your API on Kiosk (15% Fee)</a>
     <a href="/audit" style="background:#1e3a8a;color:#dbeafe;border-color:#3b82f6;">🔍 Free x402 & MCP Server Auditor</a>
-    <a href="https://www.x402scan.com/server/a1af2789-615a-4324-b3f1-83b97834ece8">🔵 x402scan (24/24 Verified)</a>
+    <a href="https://www.x402scan.com/server/a1af2789-615a-4324-b3f1-83b97834ece8">🔵 x402scan (Verified)</a>
     <a href="https://glama.ai/mcp/servers/ralf9090/agent-kiosk">🟢 Glama.ai (Rated A)</a>
-    <a href="https://smithery.ai/servers/batuhansenavci/agent-kiosk">🟠 Smithery.ai</a>
     <a href="/stats">📊 Live Agent & Wallet Dashboard (/stats)</a>
     <a href="/openapi.json">📄 OpenAPI 3.1</a>
     <a href="/llms.txt">🤖 /llms.txt</a>
@@ -2554,8 +2749,9 @@ export function createAppServer() {
           },
         },
         route_breakdown: {
-          total_x402_endpoints: 24,
+          total_x402_endpoints: Object.keys(ROUTE_HANDLERS).length + Object.keys(FEATURED_PARTNER_TOOLS).length,
           paid_per_call_endpoints: 23,
+          partner_endpoints: Object.keys(FEATURED_PARTNER_TOOLS).length,
           prepaid_pass_endpoints: 1,
           free_routes: [
             `POST ${baseUrl}/v1/free-swap`,
@@ -2569,11 +2765,29 @@ export function createAppServer() {
             `GET ${baseUrl}/llms-full.txt`,
           ],
         },
-        resources: Object.keys(ROUTE_HANDLERS).map((r) => `${baseUrl}${r}`),
-        endpoints: PRICING,
+        resources: [
+          ...Object.keys(ROUTE_HANDLERS).map((r) => `${baseUrl}${r}`),
+          ...Object.values(FEATURED_PARTNER_TOOLS).map((p) => `${baseUrl}/p/${p.slug}`),
+        ],
+        endpoints: {
+          ...PRICING,
+          ...Object.fromEntries(
+            Object.values(FEATURED_PARTNER_TOOLS).map((p) => [
+              `/p/${p.slug}`,
+              {
+                priceUsd: p.price_usdc,
+                amount: p.amount_atomic,
+                description: `[Partner · ${p.provider}] ${p.description}`,
+                mimeType: "application/json",
+                tags: ["partner", "x402", "base", "usdc", "attested"],
+                inputSchema: p.input_schema,
+              },
+            ])
+          ),
+        },
         mcp: {
           endpoint: `${baseUrl}/mcp`,
-          tools: MCP_TOOLS.map((t) => t.name),
+          tools: ALL_MCP_TOOLS.map((t) => t.name),
         },
         free_swap_endpoint: `${baseUrl}/v1/free-swap`,
       });
@@ -2853,6 +3067,7 @@ export function createAppServer() {
           tier: check.tier,
           baseUrl,
         });
+        recordExternalPayerMetric(check.payer, check.amountUsd);
         await recordTelemetry(
           "external_paid_call",
           "/v1/buy-pass",
@@ -3349,14 +3564,11 @@ export function createAppServer() {
         } else {
           partner.calls_paid = (partner.calls_paid || 0) + 1;
         }
-        const isOwnerBoost =
-          auth.payer && auth.payer.toLowerCase() === CONFIG.payToWallet.toLowerCase();
-        await recordTelemetry(
-          isOwnerBoost ? "paid_call" : "external_paid_call",
-          `/p/${slug}`,
-          req,
-          `partner:${auth.mode}`
-        );
+        const telType = classifyAuthorizedCall(auth);
+        if (telType === "external_paid_call") {
+          recordExternalPayerMetric(auth.payer, auth.mode === "x402" ? partner.price_usdc : 0);
+        }
+        await recordTelemetry(telType, `/p/${slug}`, req, `partner:${auth.mode}`);
         await flushTelemetryToCloud(true);
         const attestation = attestResponse(`/p/${slug}`, parsedData);
         const extraHeaders = auth.settlementHeader
@@ -3435,10 +3647,18 @@ export function createAppServer() {
         const data = await ROUTE_HANDLERS[pathname](body, auth);
         const attestation = attestResponse(pathname, data);
 
-        const isOwnerBoost =
-          auth.payer && auth.payer.toLowerCase() === CONFIG.payToWallet.toLowerCase();
+        const telType = classifyAuthorizedCall(auth);
+        if (telType === "external_paid_call") {
+          const paidUsd =
+            auth.mode === "x402"
+              ? auth.paidAmountAtomic
+                ? Number(auth.paidAmountAtomic) / 1e6
+                : Number(PRICING[pathname]?.priceUsd || 0)
+              : 0;
+          recordExternalPayerMetric(auth.payer, paidUsd);
+        }
         await recordTelemetry(
-          isOwnerBoost ? "paid_call" : "external_paid_call",
+          telType,
           pathname,
           req,
           auth.payer ? `${auth.mode}:${auth.payer.slice(0, 10)}` : auth.mode
@@ -3479,8 +3699,35 @@ export function createAppServer() {
         protocolVersion: "2024-11-05",
         attested: true,
         endpoint: `${baseUrl}/mcp`,
+        freeTrial: {
+          callsPerDay: MCP_DAILY_FREE_LIMIT,
+          upgradeUrl: `${baseUrl}/buy`,
+          starter7dPassUsdc: "1.00",
+          pro30dPassUsdc: "5.00",
+        },
+        payment: {
+          protocol: "x402",
+          x402Version: 2,
+          network: CONFIG.network,
+          asset: CONFIG.usdcAsset,
+          payTo: CONFIG.payToWallet,
+          priceRangeUsdc: "$0.001-$0.10",
+          methods: ["PAYMENT-SIGNATURE header", "arguments.payment_signature", "_meta['x402/payment']", "X-API-KEY / ?api_key=ak_live_..."],
+        },
+        discovery: {
+          x402: `${baseUrl}/.well-known/x402.json`,
+          openapi: `${baseUrl}/openapi.json`,
+          llms: `${baseUrl}/llms.txt`,
+          agentCard: `${baseUrl}/.well-known/agent-card.json`,
+        },
         toolsCount: ALL_MCP_TOOLS.length,
         tools: ALL_MCP_TOOLS.map((t) => t.name),
+        toolCatalog: ALL_MCP_TOOLS.map((t) => ({
+          name: t.name,
+          endpoint: t._meta?.x402?.endpoint || null,
+          priceUsd: t._meta?.x402?.priceUsd || null,
+          paymentRequired: t._meta?.x402?.paymentRequired ?? true,
+        })),
       });
     }
 
@@ -3790,6 +4037,10 @@ export function createAppServer() {
                 jsonrpc: "2.0",
                 id,
                 result: {
+                  isError: true,
+                  _meta: {
+                    "x402/payment-required": auth.challenge,
+                  },
                   content: [{ type: "text", text: JSON.stringify(teaserPayload, null, 2) }],
                 },
               },
@@ -3819,14 +4070,17 @@ export function createAppServer() {
             }
           }
           const attestation = attestResponse(mappedRoute, output);
-          const isOwnerBoost =
-            auth.payer && auth.payer.toLowerCase() === CONFIG.payToWallet.toLowerCase();
-          await recordTelemetry(
-            isOwnerBoost ? "paid_call" : "external_paid_call",
-            mappedRoute,
-            req,
-            `mcp:${auth.mode}:${toolName}`
-          );
+          const telType = classifyAuthorizedCall(auth);
+          if (telType === "external_paid_call") {
+            const paidUsd =
+              auth.mode === "x402"
+                ? auth.paidAmountAtomic
+                  ? Number(auth.paidAmountAtomic) / 1e6
+                  : Number(partnerEntry?.price_usdc || PRICING[mappedRoute]?.priceUsd || 0)
+                : 0;
+            recordExternalPayerMetric(auth.payer, paidUsd);
+          }
+          await recordTelemetry(telType, mappedRoute, req, `mcp:${auth.mode}:${toolName}`);
 
           const extraHeaders = auth.settlementHeader
             ? {

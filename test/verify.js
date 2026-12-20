@@ -16,7 +16,7 @@ try {
   assert.equal(discRes.status, 200);
   const disc = await discRes.json();
   assert.equal(disc.x402Version, 2);
-  assert.equal(disc.resources.length, 24);
+  assert.equal(disc.resources.length, 26);
 
   const favRes = await fetch(`${base}/favicon.ico`);
   assert.equal(favRes.status, 200);
@@ -333,7 +333,10 @@ try {
   assert.equal(trial2.tier, "FREE_DAILY_MCP_TRIAL_2_OF_2");
   assert.equal(trial2.trial_status.free_calls_remaining_today, 0);
 
-  const locked3 = JSON.parse((await makeUnpaidMcpCall()).result.content[0].text);
+  const locked3Raw = await makeUnpaidMcpCall();
+  assert.equal(locked3Raw.result.isError, true);
+  assert.ok(locked3Raw.result._meta?.["x402/payment-required"]?.accepts?.[0]);
+  const locked3 = JSON.parse(locked3Raw.result.content[0].text);
   assert.equal(locked3.tier, "LOCKED_X402_PAYWALL_PREVIEW");
   assert.equal(locked3.preview_data.status, "PAYMENT_REQUIRED_TO_UNLOCK");
   assert.ok(locked3.instant_human_checkout_url.endsWith("/buy"));
@@ -422,7 +425,7 @@ try {
   const cardRes = await fetch(`${base}/.well-known/agent-card.json`);
   assert.equal(cardRes.status, 200);
   const cardData = await cardRes.json();
-  assert.equal(cardData.skills.length, 24);
+  assert.equal(cardData.skills.length, 26);
 
   const promptsRes = await fetch(`${base}/mcp`, {
     method: "POST",
@@ -543,6 +546,77 @@ try {
   console.log(
     `✅ 26. Grey Ridge 70/30 Partner Tools verified (Swap Verdict: ${paidGrSwapJson.data.verdict}, BTC: $${paidGrPricesJson.data.prices.BTC})`
   );
+
+  // 27. Audit Hardening: Underpayment / wrong recipient / expired EIP-3009 pre-validation + clean telemetry separation
+  const makeSig = (authOverrides = {}) =>
+    Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        payload: {
+          signature: "0x" + "11".repeat(65),
+          authorization: {
+            from: "0x1111111111111111111111111111111111111111",
+            to: "0xd8429209Aee6A398B9707DFf5F28AAA93452eE95",
+            value: "100000",
+            validAfter: "0",
+            validBefore: String(Math.floor(Date.now() / 1000) + 300),
+            nonce: "0x" + "22".repeat(32),
+            ...authOverrides,
+          },
+        },
+      })
+    ).toString("base64");
+
+  const underpaid = await fetch(`${base}/v1/token-due-diligence`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": makeSig({ value: "1000" }) },
+    body: JSON.stringify({ query: "AERO" }),
+  });
+  assert.equal(underpaid.status, 402);
+  assert.equal((await underpaid.json()).error_code, "insufficient_amount");
+
+  const wrongRecipient = await fetch(`${base}/v1/ping`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "PAYMENT-SIGNATURE": makeSig({ to: "0x0000000000000000000000000000000000000001", value: "1000" }),
+    },
+    body: JSON.stringify({}),
+  });
+  assert.equal(wrongRecipient.status, 402);
+  assert.equal((await wrongRecipient.json()).error_code, "wrong_recipient");
+
+  const expiredAuth = await fetch(`${base}/v1/ping`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": makeSig({ validBefore: "100", value: "1000" }) },
+    body: JSON.stringify({}),
+  });
+  assert.equal(expiredAuth.status, 402);
+  assert.equal((await expiredAuth.json()).error_code, "authorization_expired");
+
+  // Verify GET 402 advertises method="GET" in Bazaar metadata
+  const get402 = await fetch(`${base}/v1/ping`, { method: "GET" });
+  assert.equal(get402.status, 402);
+  const get402Body = await get402.json();
+  assert.equal(get402Body.extensions.bazaar.info.input.method, "GET");
+
+  // Verify admin API_SECRET_KEY calls never inflate external_paid_calls
+  const postStats = await (await fetch(`${base}/v1/stats`)).json();
+  assert.ok(postStats.traffic_analysis);
+  assert.ok(postStats.traffic_analysis.internal_test_calls > 0);
+  assert.equal(postStats.funnel_telemetry.external_paid_calls, 1);
+
+  // Verify all 26 MCP tools expose price, _meta.x402, payment_signature and zero dead run.tools links
+  for (const t of mcpData.result.tools) {
+    assert.ok(/\$\d/.test(t.description), `Tool ${t.name} missing $ price in description`);
+    assert.ok(t._meta?.x402, `Tool ${t.name} missing _meta.x402`);
+    assert.ok(t.inputSchema?.properties?.payment_signature, `Tool ${t.name} missing payment_signature input`);
+  }
+  const mcpManifestText = await (await fetch(`${base}/.well-known/mcp.json`)).text();
+  const llmsFullText = await (await fetch(`${base}/llms-full.txt`)).text();
+  assert.ok(!mcpManifestText.includes("run.tools"));
+  assert.ok(!llmsFullText.includes("run.tools"));
+  console.log("✅ 27. x402 pre-validation, telemetry separation, 26/26 MCP pricing metadata & dead-link removal verified");
 } finally {
   server.close();
 }
