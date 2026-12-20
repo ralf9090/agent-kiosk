@@ -128,7 +128,7 @@ export function renderPrivacyHtml(baseUrl) {
           <li><strong>Vercel:</strong> Serverless API hosting.</li>
           <li><strong>Neon:</strong> Managed PostgreSQL database storing accounts and credit ledgers.</li>
           <li><strong>Creem.io:</strong> Merchant of Record for card checkout, tax compliance, and invoicing.</li>
-          <li><strong>Brevo:</strong> Transactional email delivery for Magic Link sign-in.</li>
+          <li><strong>SMTP2GO:</strong> Transactional email delivery for Magic Link sign-in.</li>
         </ul>
 
         <h2>3. Data Deletion &amp; Contact</h2>
